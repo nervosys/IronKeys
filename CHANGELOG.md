@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## ironkeys-tpm2 and ironkeys-kms 0.2.1 — 2026-10-18
 
-`ironkeys-tpm2` and `ironkeys-kms` 0.2.1. The other crates are unchanged.
+The other crates stay at 0.2.0.
 
 - A refusal from IronCrypto in its error state, or after a failed self-test,
   is now `internal_error` in `ironkeys-tpm2` and `ironkeys-kms`. It was
