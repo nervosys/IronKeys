@@ -67,7 +67,18 @@ impl From<std::io::Error> for Error {
 }
 
 impl From<ic_core::Error> for Error {
-    fn from(_: ic_core::Error) -> Self {
+    fn from(e: ic_core::Error) -> Self {
+        // A failed self-test leaves IronCrypto refusing every operation,
+        // hashes included; that is not the caller's input at fault.
+        if matches!(
+            e.kind(),
+            ic_core::ErrorKind::ModuleErrorState | ic_core::ErrorKind::SelfTestFailed
+        ) {
+            return Self::new(
+                "internal_error",
+                "The cryptographic module is in its error state and refuses service",
+            );
+        }
         Self::new(
             "authentication_failed",
             "Cryptographic operation rejected its input",
@@ -119,4 +130,24 @@ pub(crate) fn p384_ephemeral() -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
         "entropy_unavailable",
         "Could not draw a valid ephemeral scalar",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_module_is_not_blamed_on_the_input() {
+        use ic_core::ErrorKind as K;
+        for kind in [K::ModuleErrorState, K::SelfTestFailed] {
+            assert_eq!(
+                Error::from(ic_core::Error::new(kind, "test")).code,
+                "internal_error"
+            );
+        }
+        for kind in [K::AuthenticationFailed, K::InvalidLength] {
+            let error = Error::from(ic_core::Error::new(kind, "test"));
+            assert_eq!(error.code, "authentication_failed");
+        }
+    }
 }

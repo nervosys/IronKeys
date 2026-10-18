@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "ironkeys-kms"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ic-core",
  "ic-ec",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "ironkeys-tpm2"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ic-cipher",
  "ic-core",

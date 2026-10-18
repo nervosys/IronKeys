@@ -80,7 +80,18 @@ impl From<std::io::Error> for Error {
 }
 
 impl From<ic_core::Error> for Error {
-    fn from(_: ic_core::Error) -> Self {
+    fn from(e: ic_core::Error) -> Self {
+        // A failed self-test leaves IronCrypto refusing every operation,
+        // hashes included; that is not the caller's input at fault.
+        if matches!(
+            e.kind(),
+            ic_core::ErrorKind::ModuleErrorState | ic_core::ErrorKind::SelfTestFailed
+        ) {
+            return Self::new(
+                "internal_error",
+                "The cryptographic module is in its error state and refuses service",
+            );
+        }
         Self::new(
             "authentication_failed",
             "Cryptographic operation rejected its input",
@@ -960,6 +971,8 @@ fn tls_error(error: std::io::Error) -> Error {
         | Tls::CertificateExpired
         | Tls::CertificateNameMismatch
         | Tls::BadCertificateStatus => "key_not_trusted",
+        // IronCrypto refused locally; AWS's endpoint is not at fault.
+        Tls::FipsModule => "internal_error",
         _ => "authentication_failed",
     };
     Error::new(code, format!("AWS TLS validation failed: {tls}"))
@@ -1494,6 +1507,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_failed_module_is_not_blamed_on_the_input() {
+        use ic_core::ErrorKind as K;
+        for kind in [K::ModuleErrorState, K::SelfTestFailed] {
+            assert_eq!(
+                Error::from(ic_core::Error::new(kind, "test")).code,
+                "internal_error"
+            );
+        }
+        for kind in [K::AuthenticationFailed, K::InvalidLength] {
+            let error = Error::from(ic_core::Error::new(kind, "test"));
+            assert_eq!(error.code, "authentication_failed");
+        }
+    }
+
+    #[test]
     fn an_explicit_endpoint_allows_plain_http_only_on_loopback() {
         let arn = "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab";
         let client = || Client::for_key(arn).unwrap();
@@ -1586,6 +1614,7 @@ mod tests {
             (Tls::CertificateNameMismatch, "key_not_trusted"),
             (Tls::CertificateExpired, "key_not_trusted"),
             (Tls::HandshakeFailure, "authentication_failed"),
+            (Tls::FipsModule, "internal_error"),
             (Tls::Decode, "authentication_failed"),
         ] {
             let error = tls_error(wrap(kind));

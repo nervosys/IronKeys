@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+`ironkeys-tpm2` and `ironkeys-kms` 0.2.1. The other crates are unchanged.
+
+- A refusal from IronCrypto in its error state, or after a failed self-test,
+  is now `internal_error` in `ironkeys-tpm2` and `ironkeys-kms`. It was
+  `authentication_failed`, which blames the input; IronPrivacyGuard 0.4.0
+  made the same change.
+- `ironkeys-kms` reports IronSocketLayer's `error:fips-module` as
+  `internal_error` instead of `authentication_failed`: IronCrypto refused
+  locally during the handshake, and AWS's endpoint is not at fault.
+  IronSocketLayer 0.7.1 reports certificate checks the module refused this
+  way.
+
 ## 0.2.0
 
 Version 0.2.0 of every crate. IronCrypto 0.3 changes the
