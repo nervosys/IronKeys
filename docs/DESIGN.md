@@ -39,7 +39,9 @@ here, and IPG depends on them:
 | `src/provider.rs` | about 1,000 | Key-reference files, custody policy and the possession check at bind |
 | `src/attest.rs` | 566 | TPM attestation verification (not a custody interface) |
 
-Unsafe code is confined to the two FFI crates. Everything is P-384 only today.
+Unsafe code is confined to the two FFI crates. The device key-agreement
+providers use P-384. The low-level AWS KMS client also supports ML-DSA-65
+signing.
 
 ## Extraction plan
 
@@ -105,6 +107,36 @@ Unsafe code is confined to the two FFI crates. Everything is P-384 only today.
    its `CustodyPolicy` and custody reporting are still its own.
 
 Each step should leave IPG's full test matrix passing.
+
+## Post-quantum migration inventory
+
+Inventory each deployed key by provider and operation. Include its algorithm,
+purpose, custody class, public-key identity, validation evidence, dependencies
+and replacement owner. Record the negotiated transport separately for remote
+providers. Give priority to long-lived confidentiality, firmware verification
+keys and hardware roots that are difficult to replace. The two December 2
+statements call for prompt migration planning and vendor verification.
+[NSA transition guidance](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/)
+[ONCD, NSA and CISA joint statement](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662453/joint-statement-from-oncd-nsa-and-cisa-on-recent-advances-in-cryptographic-and/)
+
+| Interface | Capability to record |
+| --- | --- |
+| PKCS#11, TPM 2.0 and Windows CNG | The device providers use P-384 for signing and key agreement. Record the device, firmware, configured mechanism and responsible owner. |
+| AWS KMS provider | `KmsSigner` and `KmsKeyAgreement` bind P-384 keys. Record the exact key ARN, role and endpoint configuration. |
+| AWS KMS client | `mldsa65_public_key` and `sign_mldsa65_mu` support ML-DSA-65 signing. Record this separately from P-384 key agreement and from the TLS session to KMS. The FIPS endpoint configuration uses P-256 or P-384 for TLS key exchange. |
+| Software signer | Record the active signing mechanism, key location and how the key can be rotated. |
+
+Before switching a key, check support in the provider, the protocol and the
+consumers that must verify or decrypt. Exercise rotation and recovery with both
+old and new material, then record the cutover and retirement dates. Ask vendors
+for replacement plans where the current device or service lacks the required
+mechanism.
+
+Scope service identities to the exact keys and operations they need. Keep the
+management interface private and retain an independent record of key use and
+policy changes. Apply the organization's patch, authentication and incident
+response controls to the host and service around IronKeys.
+[CISA defensive guidance](https://www.cisa.gov/news-events/alerts/2026/11/30/defending-against-malicious-use-agentic-offensive-frameworks)
 
 ## What stays in IronPrivacyGuard
 
