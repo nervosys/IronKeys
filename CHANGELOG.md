@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Moves to IronCrypto 0.4.0 (`>=0.4.0, <0.5`). The `kms` feature still pulls
+  IronSocketLayer 0.7.2, which is on IronCrypto 0.3, so that build carries
+  both until IronSocketLayer moves.
+- Adds `ironkeys::inventory` and `QuantumExposure`: for each key, its
+  algorithm, role, custody class and whether its algorithm is
+  quantum-vulnerable, from IronCrypto's ontology. Adds a dependency on
+  `ic-ontology`. No cryptography is added.
+- `docs/DESIGN.md`: post-quantum inventory section, with IronWall and
+  IronFortress listed as consumers of the stack.
+
 ## ironkeys-tpm2 and ironkeys-kms 0.2.1 — 2026-10-18
 
 The other crates stay at 0.2.0.

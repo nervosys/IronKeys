@@ -2,7 +2,8 @@
 
 IronKeys is the IronSecurity stack's key-custody layer. It exists so that
 IronPrivacyGuard, IronSocketLayer and IronPKI use private keys in devices and
-services through one interface and one set of backends.
+services through one interface and one set of backends. IronWall and
+IronFortress are consumers of the stack, not members.
 
 ## Scope
 
@@ -110,33 +111,101 @@ Each step should leave IPG's full test matrix passing.
 
 ## Post-quantum migration inventory
 
-Inventory each deployed key by provider and operation. Include its algorithm,
-purpose, custody class, public-key identity, validation evidence, dependencies
-and replacement owner. Record the negotiated transport separately for remote
-providers. Give priority to long-lived confidentiality, firmware verification
-keys and hardware roots that are difficult to replace. The two December 2
-statements call for prompt migration planning and vendor verification.
-[NSA transition guidance](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/)
-[ONCD, NSA and CISA joint statement](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662453/joint-statement-from-oncd-nsa-and-cisa-on-recent-advances-in-cryptographic-and/)
+On 2026-12-02 NSA's press release "NSA Advises Immediate Transition to
+Post-Quantum Cryptography to Protect National Security Systems" told owners,
+operators and vendors of National Security Systems to accelerate the move to
+post-quantum cryptography. Among its actions: "Inventory cryptographic
+dependencies, including public-key algorithms, digital signatures, and
+firmware validation mechanisms", and "Prioritize quantum-resistant firmware
+signatures and hardware roots of trust".
+[NSA press release](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/)
+The ONCD, NSA and CISA joint statement of the same day says recent
+discoveries by frontier AI companies affect some cryptographic systems in use,
+that the agencies judge they "do not present an immediate and widespread
+threat", and urges industry and government to "expeditiously upgrade". It
+adds no new obligations that this project knows of.
+[Joint statement](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662453/joint-statement-from-oncd-nsa-and-cisa-on-recent-advances-in-cryptographic-and/)
+NSA also published a companion Cybersecurity Advisory, "Immediate Actions to
+Push Toward Post-Quantum". This project has not read it, and attributes no
+requirement to it.
+
+<!-- TODO(advisory-csa): map the companion advisory's specific actions to the
+     inventory below once the owner supplies the PDF. -->
+
+These are NSS requirements. IronKeys is not an NSS and nothing here says a
+deployment meets them. The inventory is the part of them that custody can
+serve.
+
+### What IronKeys reports
+
+`ironkeys::inventory` reports, for each managed key, its algorithm (an
+IronCrypto ontology identifier), its role, its custody class and its
+`QuantumExposure`. `inventory::signer` gives one report per algorithm a
+`Signer` offers, and `inventory::agreement` one for a `KeyAgreement`.
+`AgreementAlgorithm::quantum_vulnerable()` and
+`QuantumExposure::of(id)` answer for a single algorithm.
+
+The exposure comes from the hardness assumptions in IronCrypto's ontology
+(`ic_ontology::rests_on`), which includes those of everything the algorithm is
+built on:
+
+- `Vulnerable`: rests on RSA or elliptic-curve discrete logarithms and on
+  nothing that resists a quantum computer (ECDSA, ECDH, Ed25519, Ed448, X25519
+  and RSA signatures).
+- `Hybrid`: combines one of those with a lattice assumption (the composite
+  ML-DSA signatures). It holds while either half holds.
+- `Resistant`: rests on neither (ML-DSA, SLH-DSA, HSS/LMS).
+
+Limits. The report covers keys that have been opened as a key object; it does
+not discover keys in a device or service. It records what the algorithm rests
+on, not when a break will come. The ontology has no finite-field
+discrete-log assumption, so none is classed by it. An algorithm the ontology
+does not name is reported `Vulnerable`, never safe. The ontology has one
+SLH-DSA entry, which stands for all twelve parameter sets.
+
+### What else to record
+
+Inventory each deployed key by provider and operation. Include its purpose,
+public-key identity, validation evidence (what an operator declared, not a
+finding), dependencies and replacement owner. Record the negotiated transport
+separately for remote providers. As IronKeys' own judgment, not NSA's, long-lived
+confidentiality keys and hardware roots that are hard to replace belong early
+in the plan.
 
 | Interface | Capability to record |
 | --- | --- |
-| PKCS#11, TPM 2.0 and Windows CNG | The device providers use P-384 for signing and key agreement. Record the device, firmware, configured mechanism and responsible owner. |
+| PKCS#11, TPM 2.0 and Windows CNG | The device providers use P-384 for signing and key agreement, so both are `Vulnerable`. Record the device, firmware, configured mechanism and responsible owner. |
 | AWS KMS provider | `KmsSigner` and `KmsKeyAgreement` bind P-384 keys. Record the exact key ARN, role and endpoint configuration. |
-| AWS KMS client | `mldsa65_public_key` and `sign_mldsa65_mu` support ML-DSA-65 signing. Record this separately from P-384 key agreement and from the TLS session to KMS. The FIPS endpoint configuration uses P-256 or P-384 for TLS key exchange. |
-| Software signer | Record the active signing mechanism, key location and how the key can be rotated. |
+| AWS KMS client | `mldsa65_public_key` and `sign_mldsa65_mu` support ML-DSA-65 signing, which is `Resistant`. This is not exposed as a `Signer`, so `inventory` does not see it; record it separately, and apart from the TLS session to KMS. With `IRONKEYS_KMS_FIPS=1` the client narrows the handshake to P-384 or P-256 with AES-GCM. |
+| Software signer | Whatever mechanism the loaded key has (an ECDSA, Ed25519, Ed448 or RSA key is `Vulnerable`). Record the key location and how it can be rotated. |
 
 Before switching a key, check support in the provider, the protocol and the
 consumers that must verify or decrypt. Exercise rotation and recovery with both
-old and new material, then record the cutover and retirement dates. Ask vendors
-for replacement plans where the current device or service lacks the required
-mechanism.
+old and new material, then record the cutover and retirement dates. Ask
+vendors for replacement plans where the current device or service lacks the
+required mechanism.
 
-Scope service identities to the exact keys and operations they need. Keep the
-management interface private and retain an independent record of key use and
-policy changes. Apply the organization's patch, authentication and incident
-response controls to the host and service around IronKeys.
-[CISA defensive guidance](https://www.cisa.gov/news-events/alerts/2026/11/30/defending-against-malicious-use-agentic-offensive-frameworks)
+Hybrid key agreement, a larger ML-KEM, and runtime agility are IronCrypto
+work that does not exist in a released IronCrypto yet; IronKeys' key
+agreement is classical today. Hybrid and ML-KEM custody are not designed here.
+
+### Operational controls
+
+CISA's 2026-11-30 alert "Defending Against Malicious Use of Agentic Offensive
+Frameworks" is operational: reduce exposure, patch, use phishing-resistant
+MFA, least privilege, segmentation, outbound-traffic monitoring, logging and
+incident-response playbooks, including for exposed secrets and credentials. It
+says nothing about cryptography, so it is not cited for any algorithm choice.
+For IronKeys it bears on the host and service around it: scope service
+identities to the exact keys and operations they need, keep the management
+interface private, and retain an independent record of key use and policy
+changes.
+[CISA alert](https://www.cisa.gov/news-events/alerts/2026/11/30/defending-against-malicious-use-agentic-offensive-frameworks)
+
+### Consumers
+
+IronWall and IronFortress consume the IronSecurity stack. They are not
+members of it.
 
 ## What stays in IronPrivacyGuard
 
@@ -152,7 +221,8 @@ response controls to the host and service around IronKeys.
 
 ## Open questions
 
-- **Algorithms.** The backends implement P-384 only. IronSocketLayer's server
+- **Algorithms.** The device and service signing and agreement backends
+  implement P-384 only (the KMS client also signs ML-DSA-65, outside `Signer`). IronSocketLayer's server
   keys may need P-256, RSA or Ed25519. Which are required first?
 - **Errors.** Opening a key returns a provider error (`pkcs11::OpenError`
   carries the PKCS#11 return value and function). `Signer::sign` and

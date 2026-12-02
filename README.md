@@ -29,7 +29,7 @@ not use the `ironkeys` interface or providers yet.
 | `cng` (feature `cng`, Windows) | `CngSigner`, `CngKeyAgreement`, `create` and `delete`: P-384 keys persisted in the TPM by the Microsoft Platform Crypto Provider |
 
 The `ironkeys` crate is `no_std` without its default `std` feature, forbids
-unsafe code, and depends only on IronCrypto (`ic-core`, and `ic-sig` for the
+unsafe code, and depends only on IronCrypto (`ic-core`, `ic-ontology` for the key inventory, and `ic-sig` for the
 software provider). The `kms` feature adds IronSocketLayer for TLS; no AWS
 SDK or third-party crate is used.
 
