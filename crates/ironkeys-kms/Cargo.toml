@@ -11,11 +11,11 @@ keywords = ["cryptography", "ironsecurity"]
 categories = ["cryptography"]
 
 [dependencies]
-ic-core = { version = ">=0.3.1, <0.4" }
-ic-ec = { version = ">=0.3.1, <0.4" }
-ic-hash = { version = ">=0.3.1, <0.4" }
-ic-json = { version = ">=0.3.1, <0.4" }
-ic-mac = { version = ">=0.3.1, <0.4" }
+ic-core = { version = ">=0.4.0, <0.5" }
+ic-ec = { version = ">=0.4.0, <0.5" }
+ic-hash = { version = ">=0.4.0, <0.5" }
+ic-json = { version = ">=0.4.0, <0.5" }
+ic-mac = { version = ">=0.4.0, <0.5" }
 # The TLS 1.3 client the requests travel over.
 ironsocketlayer = { version = "0.7.0" }
 
