@@ -27,6 +27,7 @@ pub use ic_core::{Error, ErrorKind, Result};
 
 #[cfg(all(feature = "cng", windows))]
 pub mod cng;
+pub mod inventory;
 #[cfg(feature = "kms")]
 pub mod kms;
 #[cfg(any(
@@ -77,12 +78,71 @@ impl AgreementAlgorithm {
         Self::ALL.iter().copied().find(|a| a.id() == id)
     }
 
+    /// How a quantum computer bears on this algorithm, from the hardness
+    /// assumptions in IronCrypto's ontology. Every key-agreement algorithm
+    /// here rests on elliptic-curve discrete logarithms, so every one is
+    /// [`QuantumExposure::Vulnerable`].
+    pub fn quantum_exposure(self) -> QuantumExposure {
+        QuantumExposure::of(self.id()).unwrap_or(QuantumExposure::Vulnerable)
+    }
+
+    /// Whether Shor's algorithm breaks this algorithm on its own.
+    pub fn quantum_vulnerable(self) -> bool {
+        self.quantum_exposure() == QuantumExposure::Vulnerable
+    }
+
     /// Length of the raw shared secret in bytes.
     pub const fn shared_secret_len(self) -> usize {
         match self {
             Self::EcdhP256 | Self::X25519 => 32,
             Self::EcdhP384 => 48,
             Self::EcdhP521 => 66,
+        }
+    }
+}
+
+/// How a quantum computer bears on an algorithm.
+///
+/// Read from the hardness assumptions the IronCrypto ontology records for the
+/// algorithm and for everything it is built on. RSA and elliptic-curve
+/// discrete logarithms are the assumptions a large quantum computer breaks.
+/// The ontology has no finite-field discrete-log assumption, so none of its
+/// entries is classed by that one. This is an inventory aid, not a security
+/// proof: it says what the algorithm rests on, not when a break will come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum QuantumExposure {
+    /// Rests on RSA or elliptic-curve discrete logarithms and on nothing that
+    /// resists a quantum computer. Plan its replacement.
+    Vulnerable,
+    /// Combines a quantum-vulnerable assumption with a lattice one. It holds
+    /// while either half holds, so it is no weaker than the lattice half.
+    Hybrid,
+    /// Rests on no assumption a quantum computer is known to break.
+    Resistant,
+}
+
+impl QuantumExposure {
+    /// The exposure of the ontology entry `id`, or `None` if the ontology
+    /// has no such entry. An unknown algorithm is never reported as safe.
+    pub fn of(id: &str) -> Option<Self> {
+        use ic_ontology::Assumption;
+        let set = ic_ontology::rests_on(id)?;
+        let broken = set.contains(Assumption::Rsa) || set.contains(Assumption::EcDiscreteLog);
+        let lattice = set.contains(Assumption::ModuleLwe) || set.contains(Assumption::ModuleSis);
+        Some(match (broken, lattice) {
+            (true, true) => Self::Hybrid,
+            (true, false) => Self::Vulnerable,
+            (false, _) => Self::Resistant,
+        })
+    }
+
+    /// The identifier used in reports.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Vulnerable => "quantum-vulnerable",
+            Self::Hybrid => "hybrid",
+            Self::Resistant => "quantum-resistant",
         }
     }
 }
