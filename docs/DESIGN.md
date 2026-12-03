@@ -119,11 +119,13 @@ dependencies, including public-key algorithms, digital signatures, and
 firmware validation mechanisms", and "Prioritize quantum-resistant firmware
 signatures and hardware roots of trust".
 [NSA press release](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/)
-The ONCD, NSA and CISA joint statement of the same day says recent
-discoveries by frontier AI companies affect some cryptographic systems in use,
-that the agencies judge they "do not present an immediate and widespread
-threat", and urges industry and government to "expeditiously upgrade". It
-adds no new obligations that this project knows of.
+The press release also says "Frontier SI companies" (SI is Super
+Intelligence) have disclosed "recent discoveries that impact the security of
+some cryptographic systems currently in use", without naming those systems.
+The ONCD, NSA and CISA joint statement of the same day assesses that "recent SI
+advances do not present an immediate and widespread threat to that
+cryptography", and urges industry and government to "expeditiously upgrade".
+It adds no new obligations that this project knows of.
 [Joint statement](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662453/joint-statement-from-oncd-nsa-and-cisa-on-recent-advances-in-cryptographic-and/)
 NSA also published a companion Cybersecurity Advisory, "Immediate Actions to
 Push Toward Post-Quantum". This project has not read it, and attributes no
