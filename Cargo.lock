@@ -350,11 +350,14 @@ dependencies = [
 name = "ironkeys"
 version = "0.2.0"
 dependencies = [
+ "ic-cipher 0.4.0",
  "ic-core 0.4.0",
  "ic-drbg 0.4.0",
  "ic-ec 0.4.0",
  "ic-hash 0.4.0",
  "ic-json",
+ "ic-kdf 0.4.0",
+ "ic-mac 0.4.0",
  "ic-ontology 0.4.0",
  "ic-pkix 0.4.0",
  "ic-sig 0.4.0",

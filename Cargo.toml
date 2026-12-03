@@ -39,6 +39,12 @@ ironkeys-kms = { path = "crates/ironkeys-kms", version = "0.2.0", optional = tru
 ic-ec = { version = ">=0.4.0, <0.5", optional = true }
 ic-hash = { version = ">=0.4.0, <0.5", optional = true }
 ic-pkix = { version = ">=0.4.0, <0.5", optional = true }
+# Seed-wrapped identity keys: the seed comes from the DRBG, is sealed with
+# AES-256-GCM under an HKDF-SHA256 key, and is used by ic-ec.
+ic-drbg = { version = ">=0.4.0, <0.5", optional = true }
+ic-kdf = { version = ">=0.4.0, <0.5", optional = true }
+ic-mac = { version = ">=0.4.0, <0.5", optional = true }
+ic-cipher = { version = ">=0.4.0, <0.5", optional = true }
 
 # The Windows CNG provider: the native boundary to the Platform Crypto
 # Provider.
@@ -69,6 +75,25 @@ kms = ["std", "dep:ironkeys-kms", "dep:ic-ec", "dep:ic-hash", "dep:ic-pkix"]
 # The Windows CNG provider: P-384 keys persisted in the machine's TPM by the
 # Platform Crypto Provider. Builds nothing on other systems.
 cng = ["std", "dep:ironkeys-cng", "dep:ic-ec", "dep:ic-hash", "dep:ic-pkix"]
+# Ed25519 and X25519 identity keys whose seed is stored wrapped to a P-256
+# key-agreement key (an Enclave or Keystore key) and unwrapped into this
+# process for one operation at a time. Software custody.
+wrapped = [
+    "std",
+    "dep:ic-ec",
+    "dep:ic-hash",
+    "dep:ic-drbg",
+    "ic-drbg?/std",
+    "dep:ic-kdf",
+    "dep:ic-mac",
+    "dep:ic-cipher",
+]
+# The Apple provider: P-256 keys in the Secure Enclave or Keychain through
+# Security.framework. Builds nothing but the shared parts on other systems.
+apple = ["wrapped"]
+# The Android provider: keys in the Android Keystore through JNI. Builds
+# nothing but the shared parts on other systems.
+android = ["wrapped"]
 
 [lints.rust]
 unsafe_code = "forbid"

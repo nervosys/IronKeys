@@ -15,7 +15,9 @@
 //! The interface, the provider descriptions, the policy and the software
 //! provider (the `software` feature) are here. The device and service
 //! backends (PKCS#11, TPM 2.0, AWS KMS, Windows CNG) are being moved from
-//! IronPrivacyGuard; see `docs/DESIGN.md`.
+//! IronPrivacyGuard; see `docs/DESIGN.md`. The mobile providers (`apple` for
+//! the Secure Enclave and Keychain, `android` for the Android Keystore) and
+//! the seed-wrapped identity keys (`wrapped`) are new.
 //!
 //! Nothing here performs cryptography, and nothing here is validated.
 //! [`Validation`] records what an operator declares about a module; this crate
@@ -30,6 +32,8 @@ pub mod cng;
 pub mod inventory;
 #[cfg(feature = "kms")]
 pub mod kms;
+#[cfg(feature = "wrapped")]
+mod p256;
 #[cfg(any(
     feature = "pkcs11",
     feature = "tpm2",
@@ -43,6 +47,8 @@ pub mod pkcs11;
 pub mod software;
 #[cfg(feature = "tpm2")]
 pub mod tpm2;
+#[cfg(feature = "wrapped")]
+pub mod wrapped;
 
 /// A key-agreement algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
