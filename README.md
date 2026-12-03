@@ -11,8 +11,10 @@ keys wrapped by a TPM (tested against swtpm). The AWS KMS provider signs and
 agrees with keys in KMS (tested against a mock KMS on loopback, and once
 against AWS KMS in us-east-1). The Windows CNG provider signs and agrees with keys persisted in the
 machine's TPM (tested against one Windows TPM). The Android provider over
-the Android Keystore and the Apple provider over the Secure Enclave and
-Keychain have been compiled for their targets and never run. IronPrivacyGuard depends on
+the Android Keystore has been compiled for its targets and never run. The
+Apple provider over the Secure Enclave and Keychain is built, linked and
+unit-tested on macOS in CI, with no Keychain or Secure Enclave operation
+exercised; iOS is type-checked only. IronPrivacyGuard depends on
 `ironkeys-pkcs11`, `ironkeys-cng`, `ironkeys-tpm2` and `ironkeys-kms`; it does
 not use the `ironkeys` interface or providers yet.
 
@@ -22,6 +24,7 @@ not use the `ironkeys` interface or providers yet.
 | --- | --- |
 | `Signer` (re-exported from IronCrypto's `ic_core::sig`) | Sign with a key wherever it lives |
 | `KeyAgreement` | ECDH with a key wherever it lives; returns the raw shared secret |
+| `SymmetricSealer` (feature `std`) | Seal and open short secrets with an AEAD key a platform holds; `custody()` is where the symmetric key lives; versioned sealed format |
 | `Provider`, `ProviderKind` | Describe a configured backend: custody class, exportability, declared validation |
 | `Validation` | What an operator declares about a module's FIPS 140 validation |
 | `CustodyPolicy` | Which providers a host accepts: any, non-exportable, hardware, or declared-validated |
@@ -31,9 +34,9 @@ not use the `ironkeys` interface or providers yet.
 | `kms` (feature `kms`) | `KmsSigner` and `KmsKeyAgreement`: P-384 keys that stay in AWS KMS, named by exact key ARN |
 | `cng` (feature `cng`, Windows) | `CngSigner`, `CngKeyAgreement`, `create` and `delete`: P-384 keys persisted in the TPM by the Microsoft Platform Crypto Provider |
 | `apple` (feature `apple`, iOS 13+ and macOS 10.15+) | `AppleSigner`, `AppleKeyAgreement`, `create` and `delete`: P-256 keys in the Secure Enclave (hardware) or the Keychain (software); `store_blob` and `load_blob` keep a wrapped identity in the Keychain |
-| `android` (feature `android`, API 30+) | `Keystore`, `AndroidSigner`, `AndroidKeyAgreement`, `create`, `report` and `delete`: non-exportable P-256 keys, and on API 33+ native Ed25519 and X25519 keys, in the Android Keystore, with custody read from each key's `KeyInfo` |
-| `wrapped` (feature `wrapped`, implied by `apple` and `android`) | `WrappedSigner` (Ed25519) and `WrappedAgreement` (X25519): a seed kept sealed to a platform P-256 agreement key and unwrapped into memory for one operation at a time. Software custody |
-| `access` (with `apple` or `android`) | `AccessPolicy`: the user authentication a new mobile key requires, chosen by the caller, with the named preset `AccessPolicy::user_presence()` |
+| `android` (feature `android`, API 30+) | `Keystore`, `AndroidSigner`, `AndroidKeyAgreement`, `create`, `report` and `delete`: non-exportable P-256 keys, and on API 33+ native Ed25519 and X25519 keys, in the Android Keystore, with custody read from each key's `KeyInfo`; `create_sealer` and `AndroidSealer`: an AES-256-GCM Keystore key as a `SymmetricSealer`, the IV chosen by the Keystore; `prepare` methods for keys that ask on every use |
+| `wrapped` (feature `wrapped`, implied by `apple` and `android`) | `WrappedSigner` (Ed25519) and `WrappedAgreement` (X25519): a seed kept sealed to a platform P-256 agreement key (Apple) or by a `SymmetricSealer` (Android), and unwrapped into memory for one operation at a time. Software custody |
+| `access` (with `apple` or `android`) | `AccessPolicy`: the user authentication a new mobile key requires, chosen by the caller, with the named preset `AccessPolicy::user_presence()`, which asks on every use |
 
 The `ironkeys` crate is `no_std` without its default `std` feature, forbids
 unsafe code, and depends only on IronCrypto (`ic-core`, `ic-ontology` for the key inventory, and `ic-sig` for the
@@ -89,12 +92,11 @@ maintained here now.
   machine have not been run against AWS.
 - The KMS provider does not cache credentials or reuse connections: every
   operation resolves credentials and opens a connection.
-- **Apple: compile-only, never run.** The Apple provider has been
-  type-checked for `aarch64-apple-ios` and `aarch64-apple-darwin`. It has
-  never been linked against Security.framework, run on a Mac, an iPhone or a
-  simulator, or used with a Secure Enclave. `tests/apple.rs` runs on a Mac
-  with `IRONKEYS_TEST_APPLE=1` and needs a signed binary with a keychain
-  access group.
+- **Apple: no key operation run.** The Apple provider is built, linked and
+  unit-tested on macOS in CI (no Keychain or Secure Enclave operation is
+  exercised there); iOS is type-checked only; the device test,
+  `tests/apple.rs`, needs a Mac with `IRONKEYS_TEST_APPLE=1` (and a signed
+  binary with a keychain access group) and has not been run.
 - **Android: compile-only, never run; no emulator run, no physical
   device.** The Android provider has been built for `x86_64-linux-android`
   and `aarch64-linux-android`. Its device test
@@ -103,15 +105,23 @@ maintained here now.
   been run. TEE and StrongBox keys, the StrongBox fallback, the
   user-presence `KeyInfo` flags and biometric enrollment changes are
   untested. API levels below 30 are refused.
-- The Android provider has no symmetric "seal with a hardware AES key"
-  operation; a database key is wrapped by the consumer with IronCrypto over a
-  `KeyAgreement`. See `docs/DESIGN.md`.
-- IronKeys never shows a prompt. On Android the app shows `BiometricPrompt`
-  (`BIOMETRIC_STRONG | DEVICE_CREDENTIAL`) itself before using a key made
-  under `AccessPolicy::user_presence()`, and uses the key within the
-  policy's validity window. On Apple platforms the system shows the prompt
-  on every private-key operation; reusing one authentication for several
-  operations needs an `LAContext`, which this provider does not pass.
+- There is no Apple `SymmetricSealer`: the Secure Enclave holds P-256 keys
+  only, not AES keys.
+- IronKeys never shows a prompt. `AccessPolicy::user_presence()` asks on
+  every use, on both platforms; no authentication is reused. On Android each
+  operation is prepared in Rust, its `BiometricPrompt.CryptoObject`
+  authenticated by the app (`BIOMETRIC_STRONG | DEVICE_CREDENTIAL`), and
+  then finished once; a plain call on a per-use key is refused. A per-use
+  agreement key needs Android 16 QPR2 (36.1, the first release with
+  `CryptoObject(KeyAgreement)`) and is refused below it, never given a time
+  window instead, so wrapped identities on Android are sealed with the
+  Keystore AES key. On Apple platforms the system prompts inside each
+  private-key operation; IronKeys passes no `LAContext`. See
+  `docs/DESIGN.md`.
+- The Keychain backing on Apple platforms (software custody) is for the
+  simulator and Macs without a Secure Enclave. It is used only when chosen
+  explicitly, never as a fallback, and every policy stricter than `Any`
+  refuses it.
 - The Android provider takes the process's `JavaVM` and a `Context` from
   the app's runtime (`ndk-context`, or `android-activity`'s `AndroidApp`);
   it depends on neither crate and on no app framework.
