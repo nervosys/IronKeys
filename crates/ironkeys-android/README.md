@@ -9,9 +9,10 @@ This crate contains `unsafe` code, confined to the JNI calls. Use it through
 `ironkeys` with the `android` feature. The JNI function-table layout is
 transcribed from the NDK's `jni.h` and checked slot by slot.
 
-Tested on an x86_64 Android emulator (API 36) with `device-test/`, run by
-`scripts/test-android-emulator.sh`; not on a physical device, and StrongBox
-not exercised.
+**Status: compile-only.** Built for `x86_64-linux-android` and
+`aarch64-linux-android` and never run. `device-test/`, run on an emulator by
+`ironkeys`' `scripts/test-android-emulator.sh`, is built and has not been
+run. No physical device; StrongBox not exercised.
 
 AGPL-3.0-or-later, with a commercial licence available from NERVOSYS
 (licensing@nervosys.ai).

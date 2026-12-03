@@ -63,9 +63,11 @@
 //!
 //! # Status
 //!
-//! Run on an x86_64 Android emulator only, whose Keystore reports its
-//! security level (see `docs/DESIGN.md`); no physical device, and StrongBox
-//! never exercised.
+//! Compile-only so far: built for `x86_64-linux-android` and
+//! `aarch64-linux-android`, never run. The emulator test in
+//! `crates/ironkeys-android/device-test` (run by
+//! `scripts/test-android-emulator.sh`) is built and has not been run. No
+//! physical device, and StrongBox never exercised.
 
 use crate::access::AccessPolicy;
 use crate::p256;

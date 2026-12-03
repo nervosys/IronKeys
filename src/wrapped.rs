@@ -48,8 +48,8 @@
 //! with, and no header byte can change unnoticed. Unwrapping runs the same
 //! agreement inside the platform with the ephemeral public key.
 //!
-//! The scheme is composed here from IronCrypto primitives because IronCrypto
-//! does not yet offer an HPKE receiver over an external key-agreement
+//! The scheme is composed here from IronCrypto primitives because no released
+//! IronCrypto offers an HPKE receiver over an external key-agreement
 //! operation; see `docs/DESIGN.md`.
 
 use crate::p256;
