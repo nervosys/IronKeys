@@ -87,11 +87,24 @@ maintained here now.
   shared secret checked by IronCrypto against the public keys KMS returned.
   The keys were then scheduled for deletion. CI does not do this; it runs
   when `IRONKEYS_TEST_KMS_SIGNING_ARN` and `IRONKEYS_TEST_KMS_AGREEMENT_ARN`
-  are set, and makes billable KMS requests. FIPS endpoints, the GovCloud and
-  China partitions, and the credential sources other than the one on that
-  machine have not been run against AWS.
+  are set, and makes billable KMS requests. No key operation has been run
+  against a FIPS endpoint, the GovCloud or China partitions, or with a
+  credential source other than the one on that machine.
 - The KMS provider does not cache credentials or reuse connections: every
   operation resolves credentials and opens a connection.
+- **KMS transport: CNSA first, classical only when the endpoint has no
+  hybrid.** The KMS client offers SecP384r1MLKEM1024 (ML-KEM-1024 with
+  P-384, CNSA 2.0) first, then X25519MLKEM768, then classical P-384, X25519
+  and P-256, with AES-256-GCM first and no AES-128. FIPS mode offers
+  SecP384r1MLKEM1024, then P-384 alone, with AES-256-GCM only.
+  `last_transport()` on the client and on `KmsSigner` and `KmsKeyAgreement`
+  says what each request negotiated, and `Transport::diagnostic` flags a
+  session that was not CNSA 2.0 or not quantum-safe. On 2026-12-03 in
+  us-east-1, handshakes alone (no credentials, no key operation) negotiated
+  SecP384r1MLKEM1024 with the `kms-fips` endpoint and X25519MLKEM768 with the
+  regular endpoint, which does not offer SecP384r1MLKEM1024. Other regions
+  and partitions have not been checked; `IRONKEYS_TEST_KMS_TLS=1` runs the
+  check.
 - **Apple: no key operation run.** The Apple provider is built, linked and
   unit-tested on macOS in CI (no Keychain or Secure Enclave operation is
   exercised there); iOS is type-checked only; the device test,
@@ -138,7 +151,12 @@ maintained here now.
   from the platform's own `KeyInfo`, which a remote verifier cannot check.
 - Every provider but the software, Apple and Android ones supports P-384
   only; the Apple and Android ones support P-256, and Android Ed25519 and
-  X25519. The PKCS#11 and
+  X25519. None of those mobile algorithms is in CNSA 2.0 or CNSA 1.0, which
+  name P-384 for classical ECDH and ECDSA and do not include EdDSA: the
+  Secure Enclave and StrongBox hold only P-256 keys, and the Ed25519 and
+  X25519 identities exist for apps whose identity formats use them. IronKeys never picks an algorithm by
+  default (the caller names the role), and `inventory` reports each of these
+  keys as quantum-vulnerable. The PKCS#11 and
   TPM providers have been run against SoftHSM and swtpm, not against a hardware HSM or a hardware TPM, and
   the TPM provider's Windows storage root has not been run at all.
 - The TPM and CNG providers take the key's auth value as given; deriving it

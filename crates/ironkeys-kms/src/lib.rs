@@ -480,7 +480,7 @@ fn sso_credentials(fips: bool) -> Result<Option<Credentials>> {
         )
         .into_bytes(),
     );
-    let (status, body) = parse_response(&transport(&endpoint, &request, fips)?)?;
+    let (status, body) = parse_response(&transport(&endpoint, &request, fips)?.0)?;
     if status == 401 || status == 403 {
         return Err(Error::new(
             "authentication_failed",
@@ -669,7 +669,7 @@ fn http(
     }
     request.push_str("content-length: 0\r\nconnection: close\r\n\r\n");
     let wire = Zeroizing::new(request.into_bytes());
-    parse_response(&exchange(endpoint, &wire, timeout, fips_env())?)
+    parse_response(&exchange(endpoint, &wire, timeout, fips_env())?.0)
 }
 
 fn unavailable() -> Error {
@@ -918,7 +918,7 @@ fn web_identity_credentials(
         .into_bytes(),
     );
     wire.extend_from_slice(body.as_bytes());
-    let (status, response) = parse_response(&transport(&endpoint, &wire, fips)?)?;
+    let (status, response) = parse_response(&transport(&endpoint, &wire, fips)?.0)?;
     let xml = Zeroizing::new(String::from_utf8_lossy(&response).into_owned());
     if status != 200 {
         let code = xml_text(&xml, "Code").unwrap_or_default();
@@ -943,7 +943,11 @@ fn web_identity_credentials(
     }))
 }
 
-fn transport(endpoint: &Endpoint, request: &[u8], fips: bool) -> Result<Zeroizing<Vec<u8>>> {
+fn transport(
+    endpoint: &Endpoint,
+    request: &[u8],
+    fips: bool,
+) -> Result<(Zeroizing<Vec<u8>>, Option<Transport>)> {
     exchange(endpoint, request, Duration::from_secs(30), fips)
 }
 
@@ -978,13 +982,39 @@ fn tls_error(error: std::io::Error) -> Error {
     Error::new(code, format!("AWS TLS validation failed: {tls}"))
 }
 
-/// The TLS client configuration for AWS endpoints, built once per process:
-/// TLS 1.3 against the bundled public roots, HTTP/1.1, no session resumption.
-/// one for each mode. In FIPS mode the handshake is narrowed to P-256/P-384 key exchange
-/// and AES-GCM, matching the FIPS endpoints it then connects to.
+/// The key-exchange groups offered to AWS endpoints, in preference order: the
+/// CNSA 2.0 hybrid first, then the other post-quantum hybrid, then classical
+/// groups for an endpoint that offers no hybrid (reported as not quantum-safe
+/// by [`Transport`]).
+const GROUPS: [ironsocketlayer::enums::NamedGroup; 5] = {
+    use ironsocketlayer::enums::NamedGroup as G;
+    [
+        G::SecP384r1MlKem1024,
+        G::X25519MlKem768,
+        G::Secp384r1,
+        G::X25519,
+        G::Secp256r1,
+    ]
+};
+
+/// The groups offered in FIPS mode: the CNSA 2.0 hybrid, then P-384 alone.
+const FIPS_GROUPS: [ironsocketlayer::enums::NamedGroup; 2] = {
+    use ironsocketlayer::enums::NamedGroup as G;
+    [G::SecP384r1MlKem1024, G::Secp384r1]
+};
+
+/// The TLS client configuration for AWS endpoints, built once per process
+/// for each mode: TLS 1.3 against the bundled public roots, HTTP/1.1, no
+/// session resumption, and AES-256-GCM first with no AES-128.
+///
+/// Outside FIPS mode the client offers [`GROUPS`] and ChaCha20-Poly1305 as a
+/// second suite, and sends key shares for both hybrids so that an endpoint
+/// without the CNSA 2.0 hybrid costs no HelloRetryRequest. In FIPS mode it
+/// offers [`FIPS_GROUPS`] with AES-256-GCM only, matching the FIPS endpoints
+/// it then connects to.
 fn tls_config(fips: bool) -> Result<std::sync::Arc<ironsocketlayer::config::ClientConfig>> {
     use ironsocketlayer::config::{ClientConfig, Profile};
-    use ironsocketlayer::enums::{CipherSuite, NamedGroup};
+    use ironsocketlayer::enums::CipherSuite;
     static CONFIGS: [std::sync::OnceLock<std::sync::Arc<ClientConfig>>; 2] =
         [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
     let slot = &CONFIGS[usize::from(fips)];
@@ -1000,14 +1030,91 @@ fn tls_config(fips: bool) -> Result<std::sync::Arc<ironsocketlayer::config::Clie
     // Each connection carries one request; tickets would only be retained state.
     config.tickets = None;
     if fips {
-        config.common.groups = vec![NamedGroup::Secp384r1, NamedGroup::Secp256r1];
+        config.common.groups = FIPS_GROUPS.to_vec();
+        config.common.suites = vec![CipherSuite::TlsAes256GcmSha384];
+        config.initial_key_shares = 1;
+    } else {
+        config.common.groups = GROUPS.to_vec();
         config.common.suites = vec![
             CipherSuite::TlsAes256GcmSha384,
-            CipherSuite::TlsAes128GcmSha256,
+            CipherSuite::TlsChaCha20Poly1305Sha256,
         ];
-        config.initial_key_shares = 1;
+        config.initial_key_shares = 2;
     }
     Ok(slot.get_or_init(|| std::sync::Arc::new(config)).clone())
+}
+
+/// What the TLS session of one request to an AWS endpoint negotiated.
+///
+/// The stack's default prefers the CNSA 2.0 hybrid (ML-KEM-1024 with P-384),
+/// accepts another post-quantum hybrid, and connects classically only when an
+/// endpoint offers no hybrid, which it reports as not quantum-safe.
+/// [`Transport::diagnostic`] says which of these happened and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transport {
+    /// The host connected to.
+    pub host: String,
+    /// IronSocketLayer's identifier of the negotiated key-exchange group,
+    /// such as `group:secp384r1mlkem1024`.
+    pub group: &'static str,
+    /// IronSocketLayer's identifier of the negotiated cipher suite.
+    pub suite: &'static str,
+    /// Whether the key exchange was the CNSA 2.0 hybrid, SecP384r1MLKEM1024.
+    pub cnsa2: bool,
+    /// Whether the key exchange included ML-KEM. When false the session is
+    /// not quantum-safe: a recording of it could be decrypted by a quantum
+    /// computer that breaks the classical group.
+    pub quantum_safe: bool,
+}
+
+impl Transport {
+    fn of(
+        host: &str,
+        group: Option<ironsocketlayer::enums::NamedGroup>,
+        suite: Option<ironsocketlayer::enums::CipherSuite>,
+    ) -> Self {
+        use ironsocketlayer::enums::NamedGroup as G;
+        Self {
+            host: host.to_string(),
+            group: group.map_or("group:unknown", |g| g.id()),
+            suite: suite.map_or("suite:unknown", |s| s.id()),
+            cnsa2: group == Some(G::SecP384r1MlKem1024),
+            quantum_safe: matches!(
+                group,
+                Some(G::SecP384r1MlKem1024 | G::X25519MlKem768 | G::SecP256r1MlKem768)
+            ),
+        }
+    }
+
+    /// `None` for a CNSA 2.0 session. Otherwise what was negotiated, why the
+    /// CNSA 2.0 hybrid was not, and what would reach it.
+    pub fn diagnostic(&self) -> Option<String> {
+        if self.cnsa2 {
+            return None;
+        }
+        let (class, offered) = if self.quantum_safe {
+            (
+                "post-quantum, but not CNSA 2.0",
+                "SecP384r1MLKEM1024, which this client offers first",
+            )
+        } else {
+            (
+                "not quantum-safe: classical key exchange only",
+                "any post-quantum hybrid this client offers \
+                 (SecP384r1MLKEM1024, X25519MLKEM768)",
+            )
+        };
+        let hint = if self.host.contains("-fips.") {
+            ""
+        } else {
+            " AWS's kms-fips endpoint in us-east-1 accepted SecP384r1MLKEM1024 when \
+             checked (FIPS mode, IRONKEYS_KMS_FIPS=1)."
+        };
+        Some(format!(
+            "{} negotiated {} ({class}): the endpoint did not select {offered}.{hint}",
+            self.host, self.group
+        ))
+    }
 }
 
 fn exchange(
@@ -1015,7 +1122,7 @@ fn exchange(
     request: &[u8],
     timeout: Duration,
     fips: bool,
-) -> Result<Zeroizing<Vec<u8>>> {
+) -> Result<(Zeroizing<Vec<u8>>, Option<Transport>)> {
     use std::net::ToSocketAddrs;
     let network = network_error;
     let host = endpoint.host.trim_matches(['[', ']']);
@@ -1027,7 +1134,7 @@ fn exchange(
     let socket = TcpStream::connect_timeout(&address, timeout).map_err(network)?;
     socket.set_read_timeout(Some(timeout)).map_err(network)?;
     socket.set_write_timeout(Some(timeout)).map_err(network)?;
-    let response = if endpoint.tls {
+    let (response, session) = if endpoint.tls {
         use ironsocketlayer::stream::{Timeouts, TlsStream};
         use std::io::Read as _;
         let mut client = TlsStream::connect_with(
@@ -1037,6 +1144,7 @@ fn exchange(
             Timeouts::new(timeout, timeout),
         )
         .map_err(tls_error)?;
+        let session = Transport::of(host, client.report().group, client.report().suite);
         client.write_all(request).map_err(tls_error)?;
         client.flush().map_err(tls_error)?;
         // A read ends cleanly only at the server's authenticated close_notify,
@@ -1065,12 +1173,12 @@ fn exchange(
             }
             response.extend_from_slice(&chunk[..n]);
         }
-        response
+        (response, Some(session))
     } else {
         let mut stream = socket;
         stream.write_all(request).map_err(network)?;
         match read_limited(&mut stream, MAX_RESPONSE_BYTES) {
-            Ok(response) => response,
+            Ok(response) => (response, None),
             Err(error) if error.code == "limit_exceeded" => {
                 return Err(Error::new(
                     "provider_error",
@@ -1086,7 +1194,7 @@ fn exchange(
             "KMS response exceeds size limit",
         ));
     }
-    Ok(response)
+    Ok((response, session))
 }
 
 /// Split an HTTP/1.1 response into status and body, decoding chunked transfer.
@@ -1223,6 +1331,8 @@ pub struct Client {
     fips: Option<bool>,
     /// Set by [`Client::with_role_session_name`].
     session: Option<String>,
+    /// The TLS session of this client's most recent KMS request.
+    last: std::sync::Mutex<Option<Transport>>,
 }
 impl Client {
     fn call(&self, action: &str, request: Json) -> Result<Json> {
@@ -1273,7 +1383,11 @@ impl Client {
         ));
         let mut wire = Zeroizing::new(request.into_bytes());
         wire.extend_from_slice(&body);
-        let (status, response) = parse_response(&transport(&endpoint, &wire, fips)?)?;
+        let (raw, session) = transport(&endpoint, &wire, fips)?;
+        if let Some(session) = session {
+            *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+        }
+        let (status, response) = parse_response(&raw)?;
         if status != 200 {
             return Err(kms_error(status, &response));
         }
@@ -1408,13 +1522,24 @@ impl Client {
             credentials: None,
             fips: None,
             session: None,
+            last: std::sync::Mutex::new(None),
         })
+    }
+
+    /// What the TLS session of this client's most recent KMS request
+    /// negotiated, or `None` before the first request and for a plain-HTTP
+    /// endpoint (a test endpoint set with [`Client::with_endpoint`]). Check
+    /// [`Transport::diagnostic`] to report a session that was not CNSA 2.0 or
+    /// not quantum-safe.
+    pub fn last_transport(&self) -> Option<Transport> {
+        self.last.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Turn FIPS mode on or off for this client, whatever `IRONKEYS_KMS_FIPS`
     /// says: the `kms-fips` and `sts-fips` endpoints, and a handshake
-    /// narrowed to P-384 or P-256 with AES-GCM. This selects endpoints and
-    /// algorithms; it does not make this client a validated module.
+    /// narrowed to SecP384r1MLKEM1024 (ML-KEM-1024 with P-384), then P-384
+    /// alone, with AES-256-GCM. This selects endpoints and algorithms; it does
+    /// not make this client a validated module.
     pub fn with_fips(mut self, fips: bool) -> Self {
         self.fips = Some(fips);
         self
@@ -1583,21 +1708,137 @@ mod tests {
         let narrowed = tls_config(true).unwrap();
         assert_eq!(
             narrowed.common.groups,
-            [NamedGroup::Secp384r1, NamedGroup::Secp256r1]
+            [NamedGroup::SecP384r1MlKem1024, NamedGroup::Secp384r1]
         );
-        assert_eq!(
-            narrowed.common.suites,
-            [
-                CipherSuite::TlsAes256GcmSha384,
-                CipherSuite::TlsAes128GcmSha256
-            ]
-        );
+        assert_eq!(narrowed.common.suites, [CipherSuite::TlsAes256GcmSha384]);
         let default = tls_config(false).unwrap();
         assert_ne!(default.common.groups, narrowed.common.groups);
         assert_eq!(
             tls_config(true).unwrap().common.groups,
             narrowed.common.groups
         );
+    }
+
+    #[test]
+    fn the_default_handshake_is_cnsa_first_with_no_aes_128() {
+        use ironsocketlayer::enums::{CipherSuite, NamedGroup as G};
+        let config = tls_config(false).unwrap();
+        // CNSA 2.0 hybrid, the other hybrid, then classical P-384, X25519,
+        // P-256 for an endpoint with no hybrid.
+        assert_eq!(
+            config.common.groups,
+            [
+                G::SecP384r1MlKem1024,
+                G::X25519MlKem768,
+                G::Secp384r1,
+                G::X25519,
+                G::Secp256r1
+            ]
+        );
+        assert_eq!(
+            config.common.suites,
+            [
+                CipherSuite::TlsAes256GcmSha384,
+                CipherSuite::TlsChaCha20Poly1305Sha256
+            ]
+        );
+        // Both hybrids carry a share in the first flight, so an endpoint
+        // without the CNSA 2.0 hybrid needs no HelloRetryRequest.
+        assert_eq!(
+            ironsocketlayer::client::initial_share_groups(&config),
+            [G::SecP384r1MlKem1024, G::X25519MlKem768]
+        );
+        for config in [tls_config(false).unwrap(), tls_config(true).unwrap()] {
+            assert!(
+                !config
+                    .common
+                    .suites
+                    .contains(&CipherSuite::TlsAes128GcmSha256)
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_is_classed_by_its_group_and_explained_unless_cnsa() {
+        use ironsocketlayer::enums::{CipherSuite, NamedGroup as G};
+        let suite = Some(CipherSuite::TlsAes256GcmSha384);
+        let cnsa = Transport::of(
+            "kms-fips.us-east-1.amazonaws.com",
+            Some(G::SecP384r1MlKem1024),
+            suite,
+        );
+        assert!(cnsa.cnsa2 && cnsa.quantum_safe);
+        assert_eq!(cnsa.group, "group:secp384r1mlkem1024");
+        assert_eq!(cnsa.suite, "suite:tls-aes-256-gcm-sha384");
+        assert_eq!(cnsa.diagnostic(), None);
+
+        for hybrid in [G::X25519MlKem768, G::SecP256r1MlKem768] {
+            let t = Transport::of("kms.us-east-1.amazonaws.com", Some(hybrid), suite);
+            assert!(t.quantum_safe && !t.cnsa2);
+            let d = t.diagnostic().unwrap();
+            assert!(d.contains("post-quantum, but not CNSA 2.0"), "{d}");
+            assert!(d.contains("IRONKEYS_KMS_FIPS=1"), "{d}");
+        }
+
+        for classical in [
+            Some(G::Secp384r1),
+            Some(G::X25519),
+            Some(G::Secp256r1),
+            None,
+        ] {
+            let t = Transport::of("kms.us-east-1.amazonaws.com", classical, suite);
+            assert!(!t.quantum_safe && !t.cnsa2);
+            let d = t.diagnostic().unwrap();
+            assert!(d.contains("not quantum-safe"), "{d}");
+        }
+
+        // A FIPS endpoint is not told to try FIPS mode.
+        let fips = Transport::of(
+            "kms-fips.us-east-1.amazonaws.com",
+            Some(G::Secp384r1),
+            suite,
+        );
+        let d = fips.diagnostic().unwrap();
+        assert!(
+            d.contains("not quantum-safe") && !d.contains("IRONKEYS_KMS_FIPS"),
+            "{d}"
+        );
+    }
+
+    /// Handshakes with the public KMS endpoints in us-east-1, sending one
+    /// unsigned GET (KMS refuses it; only the TLS session is checked). Needs
+    /// network access, so it runs only with `IRONKEYS_TEST_KMS_TLS=1`. No
+    /// credentials are used and nothing billable happens.
+    #[test]
+    fn aws_kms_endpoints_negotiate_the_expected_hybrids() {
+        if std::env::var("IRONKEYS_TEST_KMS_TLS").as_deref() != Ok("1") {
+            return;
+        }
+        let probe = |host: &str, fips: bool| {
+            let endpoint = Endpoint {
+                host: host.to_string(),
+                port: 443,
+                tls: true,
+            };
+            let request = format!(
+                "GET / HTTP/1.1
+host: {host}
+connection: close
+
+"
+            );
+            exchange(&endpoint, request.as_bytes(), Duration::from_secs(30), fips)
+                .unwrap()
+                .1
+                .unwrap()
+        };
+        let fips = probe("kms-fips.us-east-1.amazonaws.com", true);
+        assert_eq!(fips.group, "group:secp384r1mlkem1024");
+        assert_eq!(fips.suite, "suite:tls-aes-256-gcm-sha384");
+        assert!(fips.cnsa2);
+        let regular = probe("kms.us-east-1.amazonaws.com", false);
+        assert!(regular.quantum_safe, "{regular:?}");
+        eprintln!("{}", regular.diagnostic().unwrap_or_default());
     }
 
     #[test]
