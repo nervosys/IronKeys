@@ -23,7 +23,7 @@ use ironkeys::android::{
     self, AndroidKeyAgreement, AndroidSealer, AndroidSigner, AppContext, Keystore,
     KeystoreValidation, OpenError, Role, SecurityLevel, StrongBox, Vm,
 };
-use ironkeys::sealer;
+use ironkeys::sealer::{self, Generation};
 use ironkeys::wrapped::{self, WrappedAgreement, WrappedSigner};
 use ironkeys::{
     AgreementAlgorithm, Custody, CustodyPolicy, ErrorKind, KeyAgreement, ProviderKind,
@@ -486,13 +486,45 @@ fn require_strongbox(ks: &Keystore) -> R {
 const SEAL: &str = "ironkeys-dt-seal";
 const SEAL_HW: &str = "ironkeys-dt-seal-hw";
 
+/// The generations the test "stored" beside each alias, as an app would in
+/// its own storage.
+static GENERATIONS: std::sync::Mutex<Vec<(String, Generation)>> = std::sync::Mutex::new(Vec::new());
+
+fn remember(alias: &str, generation: Generation) {
+    let mut g = GENERATIONS.lock().unwrap();
+    g.retain(|(a, _)| a != alias);
+    g.push((alias.to_owned(), generation));
+}
+
+fn recall(alias: &str) -> Result<Generation, String> {
+    let g = GENERATIONS.lock().unwrap();
+    g.iter()
+        .find(|(a, _)| a == alias)
+        .map(|(_, stored)| *stored)
+        .ok_or_else(|| format!("no stored generation for {alias}"))
+}
+
+fn open_sealer_as(
+    ks: &Keystore,
+    alias: &str,
+    generation: Generation,
+) -> Result<AndroidSealer, String> {
+    AndroidSealer::open_generation(
+        ks,
+        alias,
+        generation,
+        KeystoreValidation::NONE,
+        CustodyPolicy::Any,
+    )
+    .map_err(e("open sealer"))
+}
+
 fn open_sealer(ks: &Keystore, alias: &str) -> Result<AndroidSealer, String> {
-    AndroidSealer::open(ks, alias, KeystoreValidation::NONE, CustodyPolicy::Any)
-        .map_err(e("open sealer"))
+    open_sealer_as(ks, alias, recall(alias)?)
 }
 
 fn aes_sealer(ks: &Keystore) -> R {
-    let report = android::create_sealer(
+    let (report, generation) = android::create_sealer_generation(
         ks,
         SEAL,
         &NONE,
@@ -500,7 +532,8 @@ fn aes_sealer(ks: &Keystore) -> R {
         KeystoreValidation::NONE,
         CustodyPolicy::Any,
     )
-    .map_err(e("create_sealer"))?;
+    .map_err(e("create_sealer_generation"))?;
+    remember(SEAL, generation);
     ensure(report.unexportable, "the AES key is exportable")?;
     ensure(
         report.key_size == 256,
@@ -519,13 +552,18 @@ fn aes_sealer(ks: &Keystore) -> R {
         s.custody() == expected,
         "custody does not follow the security level",
     )?;
-    ensure(s.key_identity() == SEAL.as_bytes(), "key identity")?;
+    ensure(
+        s.key_ref() == &generation.key_ref(SEAL.as_bytes()).map_err(e("key_ref"))?,
+        "key reference",
+    )?;
+    ensure(s.generation() == generation, "generation")?;
     let secret = [0x42u8; 32];
     let a = s.seal(b"db key v1", &secret).map_err(e("seal"))?;
     let b = s.seal(b"db key v1", &secret).map_err(e("seal again"))?;
     ensure(a.len() == 32 + sealer::OVERHEAD, "sealed length")?;
     ensure(&a[..8] == b"IKSL\x01\x01\x0c\x00", "sealed header")?;
-    ensure(a[8..20] != b[8..20], "the Keystore chose the same IV twice")?;
+    ensure(&a[8..40] == s.key_ref(), "the key reference is not in the header")?;
+    ensure(a[40..52] != b[40..52], "the Keystore chose the same IV twice")?;
     let mut out = [0u8; 32];
     ensure(
         s.open(b"db key v1", &a, &mut out).map_err(e("open"))? == 32,
@@ -543,7 +581,7 @@ fn aes_sealer(ks: &Keystore) -> R {
         "the output was not wiped after a failed open",
     )?;
     let mut tampered = a.clone();
-    tampered[25] ^= 1;
+    tampered[60] ^= 1;
     let mut out = [0xaau8; 32];
     ensure(
         s.open(b"db key v1", &tampered, &mut out)
@@ -553,7 +591,7 @@ fn aes_sealer(ks: &Keystore) -> R {
     )?;
     ensure(out == [0u8; 32], "the output was not wiped after a tamper")?;
     let mut iv_changed = a.clone();
-    iv_changed[8] ^= 1;
+    iv_changed[40] ^= 1;
     ensure(
         s.open(b"db key v1", &iv_changed, &mut out)
             .map_err(|e| e.kind())
@@ -566,8 +604,21 @@ fn aes_sealer(ks: &Keystore) -> R {
         s.open(b"db key v1", &v2, &mut out).map_err(|e| e.kind()) == Err(ErrorKind::Unsupported),
         "a version-2 value was not Unsupported",
     )?;
+    // A sealer of another generation of the same alias refuses the value
+    // before the Keystore is asked.
+    let next = Generation::draw().map_err(e("draw"))?;
+    let other = open_sealer_as(ks, SEAL, next)?;
+    let mut out = [0xaau8; 32];
+    ensure(
+        other
+            .open(b"db key v1", &a, &mut out)
+            .map_err(|e| e.kind())
+            == Err(ErrorKind::InvalidParameter),
+        "a value of another generation was not refused as InvalidParameter",
+    )?;
+    ensure(out == [0xaau8; 32], "the refused open touched the output")?;
     Ok(format!(
-        "security level {}, custody {}; round trip, distinct Keystore IVs, wrong AAD, tamper and IV change refused with the output wiped, version 2 Unsupported",
+        "security level {}, custody {}; round trip, distinct Keystore IVs, wrong AAD, tamper and IV change refused with the output wiped, another generation refused before the Keystore, version 2 Unsupported",
         report.security_level.id(),
         s.custody().id()
     ))
@@ -580,7 +631,14 @@ fn sealer_policy(ks: &Keystore) -> R {
         strongbox: both,
         trusted_environment: both,
     };
-    let declared = AndroidSealer::open(ks, SEAL, both, CustodyPolicy::DeclaredValidated);
+    let generation = recall(SEAL)?;
+    let declared = AndroidSealer::open_generation(
+        ks,
+        SEAL,
+        generation,
+        both,
+        CustodyPolicy::DeclaredValidated,
+    );
     let hardware_level = matches!(
         report.security_level,
         SecurityLevel::StrongBox | SecurityLevel::TrustedEnvironment
@@ -590,7 +648,7 @@ fn sealer_policy(ks: &Keystore) -> R {
         "a declaration followed an AES key to a level it was not made for",
     )?;
     if report.provider.kind == ProviderKind::AndroidKeystoreSoftware {
-        let made = android::create_sealer(
+        let made = android::create_sealer_generation(
             ks,
             SEAL_HW,
             &NONE,
@@ -608,7 +666,13 @@ fn sealer_policy(ks: &Keystore) -> R {
         )?;
         ensure(
             matches!(
-                AndroidSealer::open(ks, SEAL, KeystoreValidation::NONE, CustodyPolicy::Hardware),
+                AndroidSealer::open_generation(
+                    ks,
+                    SEAL,
+                    generation,
+                    KeystoreValidation::NONE,
+                    CustodyPolicy::Hardware
+                ),
                 Err(OpenError::Policy)
             ),
             "a software-level AES key opened under the Hardware policy",
@@ -855,7 +919,7 @@ fn auth_create(ks: &Keystore) -> R {
     )
     .map_err(e("create signer under user_presence"))?;
     notes.push(per_use_report(AUTH_SIGN, &r)?);
-    let r = android::create_sealer(
+    let (r, generation) = android::create_sealer_generation(
         ks,
         AUTH_SEAL,
         &preset,
@@ -864,6 +928,7 @@ fn auth_create(ks: &Keystore) -> R {
         CustodyPolicy::Any,
     )
     .map_err(e("create sealer under user_presence"))?;
+    remember(AUTH_SEAL, generation);
     notes.push(per_use_report(AUTH_SEAL, &r)?);
     match android::create(
         ks,

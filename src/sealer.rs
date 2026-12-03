@@ -8,9 +8,13 @@
 //! only through the module, under its access policy.
 //!
 //! The Android Keystore implements it with an AES-256-GCM key
-//! (`android::AndroidSealer`). Its identity is the alias, which a recreated
-//! key shares; see [`Generation`] for the limit and the partial remedy. There is no Apple implementation: the Secure
-//! Enclave holds P-256 keys only, not AES keys.
+//! (`android::AndroidSealer`). A Keystore AES key carries no application
+//! data, so its name (the alias) cannot tell a key from its replacement; the
+//! application keeps a [`Generation`] beside the alias, and the sealer's
+//! **key reference** is derived from both. Every sealed value carries that
+//! reference, so a value for another key or generation is refused before the
+//! module is asked. There is no Apple implementation: the Secure Enclave
+//! holds P-256 keys only, not AES keys.
 //!
 //! # Sealed format, version 1
 //!
@@ -21,16 +25,35 @@
 //! | 5 | 1 | algorithm: `0x01` AES-256-GCM |
 //! | 6 | 1 | IV length, `0x0c` (12) |
 //! | 7 | 1 | reserved, `0x00` |
-//! | 8 | 12 | IV, chosen by the module |
-//! | 20 | n | ciphertext, as long as the plaintext |
-//! | 20 + n | 16 | GCM tag |
+//! | 8 | 32 | key reference: SHA-256 of the key's [`Generation::identity`] |
+//! | 40 | 12 | IV, chosen by the module |
+//! | 52 | n | ciphertext, as long as the plaintext |
+//! | 52 + n | 16 | GCM tag |
 //!
-//! The GCM associated data is the first 20 bytes (header and IV), then the
-//! caller's associated data as a 32-bit big-endian length and its bytes. A
-//! sealed value therefore opens only with the associated data it was sealed
-//! with, and no header byte can change unnoticed. The module chooses the IV:
-//! the caller never supplies one, so a `(key, IV)` pair is never reused by
-//! this code.
+//! The GCM associated data is the first 52 bytes (header, key reference and
+//! IV), then the caller's associated data as a 32-bit big-endian length and
+//! its bytes. A sealed value therefore opens only with the associated data
+//! it was sealed with, and no header byte, key reference included, can change
+//! unnoticed. The module chooses the IV: the caller never supplies one, so a
+//! `(key, IV)` pair is never reused by this code.
+//!
+//! # The key reference
+//!
+//! The reference is the full SHA-256 output, not a truncation. It is public,
+//! and it exists so that `open` can refuse a value for another key or
+//! generation before the module is asked, which on a per-use key is before
+//! the user is prompted. It is a pre-check only: a value that passes it is
+//! still authenticated by GCM over the whole header. Two different keys
+//! share a reference only through a SHA-256 collision (about 2^-128 for any
+//! pair, so no realistic number of keys makes one likely), and even then the
+//! cost is the prompt this check exists to save, never an opening that
+//! should not happen.
+//!
+//! The format was defined with the reference in it before any release, so
+//! there is no earlier layout to read. A value in the layout of the
+//! unreleased drafts, which had no reference and a 20-byte header, is
+//! refused (as `InvalidParameter`, before the module is asked), not
+//! reinterpreted.
 
 use crate::{Custody, Error, ErrorKind, Provider, Result};
 
@@ -41,11 +64,11 @@ pub const GENERATION_LEN: usize = 16;
 ///
 /// Sixteen random bytes drawn when a key is created (by
 /// [`Generation::draw`], from IronCrypto's `Rng::from_os()`), kept by the
-/// application, and folded into [`SymmetricSealer::key_identity`] by
-/// [`Generation::identity`]. A scheme-2 wrapped blob names its key by the
-/// SHA-256 of that identity, so a blob sealed under one generation is
+/// application beside the key's alias, and folded into the sealer's
+/// [`SymmetricSealer::key_ref`] by [`Generation::key_ref`]. Every sealed
+/// value carries that reference, so a value sealed under one generation is
 /// refused by a sealer of another before the module is asked and before any
-/// prompt.
+/// prompt, whether it is a raw `IKSL` value or inside a scheme-2 blob.
 ///
 /// # What this does and does not bind
 ///
@@ -55,21 +78,17 @@ pub const GENERATION_LEN: usize = 16;
 /// key was configured with). The generation is therefore **not** bound to
 /// the key. It is a record the application keeps next to the key, and it
 /// closes exactly this failure: the key is replaced through
-/// `android::create_sealer_generation` (which draws a new generation),
-/// the application stores the new generation, and an older blob arrives.
+/// `android::create_sealer_generation` (which draws a new generation), the
+/// application stores the new generation, and an older value arrives.
 /// It does **not** close a key replaced outside this crate (the
 /// application, or another library, calling the Keystore directly under the
 /// same alias, with the old generation still on record), nor a lost record.
-/// In those cases the old behaviour remains: the check passes, the user is
-/// prompted, and `open` refuses with `AuthenticationFailed`. Nothing is
-/// ever opened that should not be; the cost is a needless prompt.
+/// In those cases the check passes, the user is prompted, and `open`
+/// refuses with `AuthenticationFailed`. Nothing is ever opened that should
+/// not be; the cost is a needless prompt.
 ///
-/// A sealer without a generation keeps the bare-alias identity, so blobs
-/// written before this existed mean what they always did.
-///
-/// IKSL values themselves name no key (version 1 has no key field), so
-/// `open` on a raw IKSL value has no pre-check at all: keep the identity
-/// beside the value if you need one.
+/// Storing the generation is the application's job; this crate keeps no
+/// state.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Generation([u8; GENERATION_LEN]);
 
@@ -104,10 +123,10 @@ impl Generation {
         Ok(Self(g))
     }
 
-    /// The key identity for `alias` in this generation: a domain label, the
-    /// alias length as a 32-bit big-endian integer, the alias, then the
-    /// generation. The length keeps one alias from running into another's
-    /// tag, and the label keeps the result apart from a bare alias.
+    /// The bytes a key reference hashes, for `alias` in this generation: a
+    /// domain label, the alias length as a 32-bit big-endian integer, the
+    /// alias, then the generation. The length keeps one alias from running
+    /// into another's generation bytes.
     pub fn identity(&self, alias: &[u8]) -> Result<Vec<u8>> {
         let len = u32::try_from(alias.len())
             .map_err(|_| Error::new(ErrorKind::InvalidLength, "the alias is too long"))?;
@@ -117,6 +136,18 @@ impl Generation {
         v.extend_from_slice(alias);
         v.extend_from_slice(&self.0);
         Ok(v)
+    }
+
+    /// The key reference for `alias` in this generation: the SHA-256 of
+    /// [`Generation::identity`]. This is what a sealer returns from
+    /// [`SymmetricSealer::key_ref`] and what every sealed value carries.
+    #[cfg(feature = "wrapped")]
+    pub fn key_ref(&self, alias: &[u8]) -> Result<[u8; KEY_REF_LEN]> {
+        use ic_core::traits::Digest;
+        let digest = ic_hash::Sha256::digest(&self.identity(alias)?)?;
+        let mut r = [0u8; KEY_REF_LEN];
+        r.copy_from_slice(digest.as_ref());
+        Ok(r)
     }
 }
 
@@ -156,28 +187,26 @@ pub trait SymmetricSealer: Send + Sync {
     /// The provider description, read from the key's own report.
     fn provider(&self) -> Provider;
 
-    /// Bytes that name the key within its provider (for the Android Keystore,
-    /// its alias, or the alias with a [`Generation`]). Public; used to refuse
-    /// a sealed value meant for another key before the module is asked, and
-    /// so before any prompt.
-    ///
-    /// A bare alias names a slot, not a key: a key deleted and recreated
-    /// under the same alias has the same identity, so a value sealed under
-    /// the old key passes that check, costs a prompt, and is refused only by
-    /// `open` with `AuthenticationFailed`. An identity built with
-    /// [`Generation::identity`] changes whenever the generation changes; see
-    /// [`Generation`] for what that does and does not cover.
-    fn key_identity(&self) -> &[u8];
+    /// The key reference: 32 public bytes that name this key in this
+    /// [`Generation`] (see [`Generation::key_ref`]). Every sealed value
+    /// carries it, `seal` writes it, and `open` must refuse a value whose
+    /// reference differs, with `InvalidParameter`, **before** the module is
+    /// asked, so before any prompt. This crate's implementations make that
+    /// check in one shared parser; so must any other.
+    fn key_ref(&self) -> &[u8; KEY_REF_LEN];
 
     /// Seal `plaintext` under `aad`, returning the sealed form (version 1,
     /// above). The module chooses the IV.
     fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>>;
 
     /// Open `sealed` under `aad`, writing the plaintext to the front of
-    /// `out` and returning its length. A wrong `aad`, a modified value or
-    /// the wrong key is refused with `AuthenticationFailed`; `out` shorter
-    /// than the plaintext is refused with `InvalidLength`. On any failure
-    /// `out` holds no plaintext. The caller wipes `out`.
+    /// `out` and returning its length. A value for another key reference
+    /// (another key or generation) or in another format is refused with
+    /// `InvalidParameter` or `Unsupported` before the module is asked. A wrong
+    /// `aad`, a modified value, or a key replaced outside this crate under an
+    /// unchanged reference is refused with `AuthenticationFailed`; `out`
+    /// shorter than the plaintext is refused with `InvalidLength`. On any
+    /// failure `out` holds no plaintext. The caller wipes `out`.
     fn open(&self, aad: &[u8], sealed: &[u8], out: &mut [u8]) -> Result<usize>;
 }
 
@@ -185,12 +214,18 @@ pub trait SymmetricSealer: Send + Sync {
 pub const MAGIC: [u8; 4] = *b"IKSL";
 /// The sealed format version this code writes and reads.
 pub const VERSION: u8 = 1;
+/// The length of a key reference.
+pub const KEY_REF_LEN: usize = 32;
 /// The IV length.
 pub const IV_LEN: usize = 12;
 /// The tag length.
 pub const TAG_LEN: usize = 16;
-/// The header and IV that start every sealed value.
-pub const PREFIX_LEN: usize = 8 + IV_LEN;
+/// Where the key reference starts.
+const KEY_REF_AT: usize = 8;
+/// Where the IV starts.
+const IV_AT: usize = KEY_REF_AT + KEY_REF_LEN;
+/// The header, key reference and IV that start every sealed value.
+pub const PREFIX_LEN: usize = IV_AT + IV_LEN;
 /// The bytes sealing adds to a plaintext.
 pub const OVERHEAD: usize = PREFIX_LEN + TAG_LEN;
 /// The longest plaintext accepted.
@@ -198,9 +233,13 @@ pub const MAX_PLAINTEXT: usize = 64 * 1024;
 /// The longest associated data accepted.
 pub const MAX_AAD: usize = 64 * 1024;
 
-/// The header and IV of a version-1 sealed value.
+/// The header, key reference and IV of a version-1 sealed value.
 #[cfg_attr(not(all(feature = "android", target_os = "android")), allow(dead_code))]
-pub(crate) fn prefix(algorithm: SealAlgorithm, iv: &[u8]) -> Result<[u8; PREFIX_LEN]> {
+pub(crate) fn prefix(
+    algorithm: SealAlgorithm,
+    key_ref: &[u8; KEY_REF_LEN],
+    iv: &[u8],
+) -> Result<[u8; PREFIX_LEN]> {
     let iv: [u8; IV_LEN] = iv.try_into().map_err(|_| {
         Error::new(
             ErrorKind::ProviderRefused,
@@ -213,12 +252,13 @@ pub(crate) fn prefix(algorithm: SealAlgorithm, iv: &[u8]) -> Result<[u8; PREFIX_
     p[5] = algorithm.byte();
     p[6] = IV_LEN as u8;
     p[7] = 0;
-    p[8..].copy_from_slice(&iv);
+    p[KEY_REF_AT..IV_AT].copy_from_slice(key_ref);
+    p[IV_AT..].copy_from_slice(&iv);
     Ok(p)
 }
 
-/// The GCM associated data: the prefix, then the caller's data with its
-/// length.
+/// The GCM associated data: the prefix (which holds the key reference), then
+/// the caller's data with its length.
 #[cfg_attr(not(all(feature = "android", target_os = "android")), allow(dead_code))]
 pub(crate) fn gcm_aad(prefix: &[u8; PREFIX_LEN], aad: &[u8]) -> Result<Vec<u8>> {
     if aad.len() > MAX_AAD {
@@ -276,7 +316,7 @@ pub(crate) struct Parsed<'a> {
 impl Parsed<'_> {
     /// The IV the module chose.
     pub(crate) fn iv(&self) -> &[u8] {
-        &self.prefix[8..]
+        &self.prefix[IV_AT..]
     }
 
     /// The plaintext length.
@@ -285,15 +325,22 @@ impl Parsed<'_> {
     }
 }
 
-/// Parse a sealed value for `algorithm`, refusing anything this version
-/// does not write.
-pub(crate) fn parse(algorithm: SealAlgorithm, sealed: &[u8]) -> Result<Parsed<'_>> {
+/// Parse a sealed value for `algorithm` and the key `key_ref`, refusing
+/// anything this version does not write and anything for another key
+/// reference. This runs before the module is asked.
+///
+/// The reference is public, so the comparison needs no constant time.
+pub(crate) fn parse<'a>(
+    algorithm: SealAlgorithm,
+    key_ref: &[u8; KEY_REF_LEN],
+    sealed: &'a [u8],
+) -> Result<Parsed<'a>> {
     let malformed = |why| Error::new(ErrorKind::InvalidParameter, why);
     if sealed.len() < OVERHEAD {
-        return Err(malformed("a sealed value is at least 36 bytes"));
+        return Err(malformed("a sealed value is at least 68 bytes"));
     }
     if sealed.len() > OVERHEAD + MAX_PLAINTEXT {
-        return Err(malformed("a sealed value is at most 64 KiB plus 36 bytes"));
+        return Err(malformed("a sealed value is at most 64 KiB plus 68 bytes"));
     }
     if sealed[..4] != MAGIC {
         return Err(malformed("not a sealed value"));
@@ -309,6 +356,11 @@ pub(crate) fn parse(algorithm: SealAlgorithm, sealed: &[u8]) -> Result<Parsed<'_
     }
     if sealed[6] != IV_LEN as u8 || sealed[7] != 0 {
         return Err(malformed("unknown IV length or reserved byte"));
+    }
+    if sealed[KEY_REF_AT..IV_AT] != key_ref[..] {
+        return Err(malformed(
+            "the value was sealed under another key or generation, or before key references existed",
+        ));
     }
     let mut prefix = [0u8; PREFIX_LEN];
     prefix.copy_from_slice(&sealed[..PREFIX_LEN]);
@@ -360,6 +412,9 @@ fn wipe(buf: &mut [u8]) {
 
 /// A host implementation for tests: an AES-256-GCM key in memory through
 /// IronCrypto, with nonces chosen by IronCrypto's `Sealer`. Not a provider.
+/// It parses before it touches the key, as `AndroidSealer` does, and counts
+/// the calls that got past the parse: those stand for "the Keystore was
+/// asked" (and so, on a per-use key, for a prompt).
 #[cfg(all(test, feature = "wrapped"))]
 pub(crate) mod testing {
     use super::*;
@@ -367,26 +422,64 @@ pub(crate) mod testing {
     use ic_cipher::{Aes256Gcm, Opener, Sealer};
     use ic_core::Zeroizing;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The Opener's fixed field: every value this sealer writes carries it.
+    const OPEN_FIXED: [u8; 4] = *b"TEST";
+
+    /// The generation `new` uses, so a test that does not care gets one.
+    pub(crate) const GEN0: [u8; GENERATION_LEN] = [0x5a; GENERATION_LEN];
 
     pub(crate) struct TestSealer {
         key: Zeroizing<[u8; 32]>,
+        fixed: [u8; 4],
         sealer: Mutex<Sealer<Aes256Gcm>>,
-        identity: Vec<u8>,
+        key_ref: [u8; KEY_REF_LEN],
+        module_calls: AtomicUsize,
     }
 
     impl TestSealer {
-        pub(crate) fn new(identity: &[u8]) -> Self {
+        pub(crate) fn new(alias: &[u8]) -> Self {
+            Self::with_generation(alias, Generation::from_bytes(GEN0))
+        }
+
+        pub(crate) fn with_generation(alias: &[u8], generation: Generation) -> Self {
             let mut key = Zeroizing::new([0u8; 32]);
             ic_drbg::Rng::from_os()
                 .unwrap()
                 .fill(key.get_mut())
                 .unwrap();
-            let sealer = Sealer::<Aes256Gcm>::new(key.get(), *b"TEST").unwrap();
+            Self::from_parts(key, OPEN_FIXED, generation.key_ref(alias).unwrap())
+        }
+
+        /// The same AES key under another key reference: a replacement
+        /// that a test can hand a value to. It is for opening; its own
+        /// nonces use another fixed field so that `(key, nonce)` never
+        /// repeats, which also means its own values do not open in it.
+        pub(crate) fn sibling_with_ref(&self, key_ref: [u8; KEY_REF_LEN]) -> Self {
+            let mut key = Zeroizing::new([0u8; 32]);
+            key.get_mut().copy_from_slice(self.key.get());
+            Self::from_parts(key, *b"SIBL", key_ref)
+        }
+
+        fn from_parts(
+            key: Zeroizing<[u8; 32]>,
+            fixed: [u8; 4],
+            key_ref: [u8; KEY_REF_LEN],
+        ) -> Self {
+            let sealer = Sealer::<Aes256Gcm>::new(key.get(), fixed).unwrap();
             Self {
                 key,
+                fixed,
                 sealer: Mutex::new(sealer),
-                identity: identity.to_vec(),
+                key_ref,
+                module_calls: AtomicUsize::new(0),
             }
+        }
+
+        /// How many seals and opens got past the parse to the key.
+        pub(crate) fn module_calls(&self) -> usize {
+            self.module_calls.load(Ordering::SeqCst)
         }
     }
 
@@ -400,8 +493,8 @@ pub(crate) mod testing {
         fn provider(&self) -> Provider {
             Provider::new(ProviderKind::Software)
         }
-        fn key_identity(&self) -> &[u8] {
-            &self.identity
+        fn key_ref(&self) -> &[u8; KEY_REF_LEN] {
+            &self.key_ref
         }
         fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
             check_plaintext(plaintext)?;
@@ -411,24 +504,26 @@ pub(crate) mod testing {
             // (`fixed || counter`, ic-cipher's construction); the Sealer
             // still chooses it, and the assertion below checks it did.
             let mut nonce = [0u8; IV_LEN];
-            nonce[..4].copy_from_slice(b"TEST");
+            nonce[..4].copy_from_slice(&self.fixed);
             nonce[4..].copy_from_slice(&sealer.counter().to_be_bytes());
-            let prefix = prefix(SealAlgorithm::Aes256Gcm, &nonce)?;
+            let prefix = prefix(SealAlgorithm::Aes256Gcm, &self.key_ref, &nonce)?;
             let aad = gcm_aad(&prefix, aad)?;
             let mut body = plaintext.to_vec();
             let mut tag = [0u8; TAG_LEN];
+            self.module_calls.fetch_add(1, Ordering::SeqCst);
             let used = sealer.seal(&aad, &mut body, &mut tag)?;
             assert_eq!(used, nonce);
             body.extend_from_slice(&tag);
             encode(&prefix, plaintext.len(), &body)
         }
         fn open(&self, aad: &[u8], sealed: &[u8], out: &mut [u8]) -> Result<usize> {
-            let parsed = parse(SealAlgorithm::Aes256Gcm, sealed)?;
+            let parsed = parse(SealAlgorithm::Aes256Gcm, &self.key_ref, sealed)?;
             let aad = gcm_aad(&parsed.prefix, aad)?;
             let n = parsed.plaintext_len();
             open_wiping(out, n, |buf| {
+                self.module_calls.fetch_add(1, Ordering::SeqCst);
                 buf.copy_from_slice(&parsed.body[..n]);
-                let mut opener = Opener::<Aes256Gcm>::new(self.key.get(), *b"TEST")?;
+                let mut opener = Opener::<Aes256Gcm>::new(self.key.get(), OPEN_FIXED)?;
                 opener
                     .open(parsed.iv(), &aad, buf, &parsed.body[n..])
                     .map_err(|_| does_not_open())
@@ -439,7 +534,7 @@ pub(crate) mod testing {
 
 #[cfg(all(test, feature = "wrapped"))]
 mod tests {
-    use super::testing::TestSealer;
+    use super::testing::{GEN0, TestSealer};
     use super::*;
 
     fn no_plaintext(out: &[u8]) -> bool {
@@ -459,7 +554,33 @@ mod tests {
         }
         let a = s.seal(b"", b"same").unwrap();
         let b = s.seal(b"", b"same").unwrap();
-        assert_ne!(a[8..20], b[8..20]);
+        assert_ne!(a[40..52], b[40..52]);
+        assert_eq!(a[8..40], b[8..40]);
+    }
+
+    /// The format table, field by field, against what `seal` writes.
+    #[test]
+    fn lengths_and_offsets_match_the_format_table() {
+        assert_eq!(KEY_REF_LEN, 32);
+        assert_eq!(PREFIX_LEN, 52);
+        assert_eq!(OVERHEAD, 68);
+        let s = TestSealer::new(b"k");
+        let sealed = s.seal(b"", &[0xc3u8; 32]).unwrap();
+        assert_eq!(sealed.len(), 100);
+        assert_eq!(&sealed[..8], b"IKSL\x01\x01\x0c\x00");
+        assert_eq!(&sealed[8..40], s.key_ref());
+        let parsed = parse(SealAlgorithm::Aes256Gcm, s.key_ref(), &sealed).unwrap();
+        assert_eq!(parsed.iv(), &sealed[40..52]);
+        assert_eq!(parsed.body, &sealed[52..]);
+        assert_eq!(parsed.plaintext_len(), 32);
+        // Ciphertext is as long as the plaintext, then a 16-byte tag.
+        assert_eq!(sealed.len() - 52 - TAG_LEN, 32);
+        // The shortest and longest values the parser admits.
+        assert_eq!(s.seal(b"", &[]).unwrap().len(), OVERHEAD);
+        assert_eq!(
+            s.seal(b"", &vec![0u8; MAX_PLAINTEXT]).unwrap().len(),
+            OVERHEAD + MAX_PLAINTEXT
+        );
     }
 
     #[test]
@@ -472,12 +593,16 @@ mod tests {
         let e = s.open(b"wrong", &sealed, &mut out).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::AuthenticationFailed);
         assert_eq!(out, [0u8; 32]);
+        // The same reference over a different AES key (a key replaced
+        // outside this crate, the old generation still on record): the
+        // reference matches, so the module is asked, and it refuses.
         let other = TestSealer::new(b"k");
         let mut out = [0xaau8; 32];
         assert_eq!(
             other.open(b"right", &sealed, &mut out).unwrap_err().kind(),
             ErrorKind::AuthenticationFailed
         );
+        assert_eq!(other.module_calls(), 1);
         assert_eq!(out, [0u8; 32]);
     }
 
@@ -506,6 +631,92 @@ mod tests {
     }
 
     #[test]
+    fn a_value_for_another_key_or_generation_is_refused_before_the_module_is_asked() {
+        let g1 = Generation::from_bytes([1; GENERATION_LEN]);
+        let g2 = Generation::from_bytes([2; GENERATION_LEN]);
+        let sealed_by = TestSealer::with_generation(b"alias", g1);
+        let sealed = sealed_by.seal(b"ctx", &[7u8; 32]).unwrap();
+        assert_eq!(sealed_by.module_calls(), 1);
+        let others = [
+            // Same alias, new generation: the replaced key.
+            TestSealer::with_generation(b"alias", g2),
+            // Another alias, same generation.
+            TestSealer::with_generation(b"other", g1),
+            // Another alias that extends this one.
+            TestSealer::with_generation(b"alias2", g1),
+        ];
+        for other in &others {
+            let mut out = [0xaau8; 32];
+            let e = other.open(b"ctx", &sealed, &mut out).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::InvalidParameter);
+            assert_eq!(other.module_calls(), 0, "the module was asked");
+            assert_eq!(out, [0xaau8; 32], "the output was touched");
+        }
+        // The same alias and generation (the app reopened the key) name the
+        // same reference, so such a sealer is not refused at the pre-check.
+        let again = TestSealer::with_generation(b"alias", g1);
+        assert_eq!(again.key_ref(), sealed_by.key_ref());
+        assert_eq!(again.module_calls(), 0);
+    }
+
+    /// Every one of the 256 bits of the key reference: flipped, the value is
+    /// for another reference and is refused unasked; and when the flipped
+    /// reference is the sealer's own (a replacement key the value was never
+    /// sealed under), the associated data, which binds the reference the
+    /// value was sealed with, fails authentication.
+    #[test]
+    fn a_bit_flip_in_the_key_reference_is_refused_and_fails_authentication() {
+        let s = TestSealer::new(b"k");
+        let sealed = s.seal(b"ctx", &[0x42u8; 32]).unwrap();
+        for bit in 0..KEY_REF_LEN * 8 {
+            let mut bad = sealed.clone();
+            bad[8 + bit / 8] ^= 1 << (bit % 8);
+            // 1. Refused by the pre-check with no call to the key.
+            let calls = s.module_calls();
+            let mut out = [0xaau8; 32];
+            let e = s.open(b"ctx", &bad, &mut out).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::InvalidParameter, "bit {bit}");
+            assert_eq!(s.module_calls(), calls, "bit {bit}");
+            // 2. A sealer that holds the same AES key under the flipped
+            // reference passes the pre-check, and GCM refuses.
+            let mut forged_ref = [0u8; KEY_REF_LEN];
+            forged_ref.copy_from_slice(&bad[8..40]);
+            let sibling = s.sibling_with_ref(forged_ref);
+            let mut out = [0xaau8; 32];
+            let e = sibling.open(b"ctx", &bad, &mut out).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::AuthenticationFailed, "bit {bit}");
+            assert_eq!(sibling.module_calls(), 1, "bit {bit}");
+            assert_eq!(out, [0u8; 32], "bit {bit}");
+        }
+        // Control: the sibling opens the value when the reference is intact
+        // and is its own, so the failures above are the flips.
+        let twin = s.sibling_with_ref(*s.key_ref());
+        let mut out = [0u8; 32];
+        assert_eq!(twin.open(b"ctx", &sealed, &mut out).unwrap(), 32);
+        assert_eq!(out, [0x42u8; 32]);
+    }
+
+    /// A value in the layout of the unreleased drafts (20-byte prefix, no key
+    /// reference) is refused cleanly, and the module is never asked.
+    #[test]
+    fn values_in_the_earlier_layout_are_refused_cleanly() {
+        let s = TestSealer::new(b"k");
+        for len in [0usize, 31, 32, 33, 500] {
+            let sealed = s.seal(b"", &vec![0x11u8; len]).unwrap();
+            // The drafts' layout: header, then IV, ciphertext and tag.
+            let mut old = Vec::new();
+            old.extend_from_slice(&sealed[..8]);
+            old.extend_from_slice(&sealed[40..]);
+            assert_eq!(old.len(), sealed.len() - KEY_REF_LEN);
+            let mut out = vec![0xaau8; len];
+            let e = s.open(b"", &old, &mut out).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::InvalidParameter, "plaintext {len}");
+            assert!(no_plaintext(&out));
+        }
+        assert_eq!(s.module_calls(), 5, "only the five seals reached the key");
+    }
+
+    #[test]
     fn a_generation_identity_depends_on_every_input_and_never_equals_an_alias() {
         let a = Generation::from_bytes([1; GENERATION_LEN]);
         let b = Generation::from_bytes([2; GENERATION_LEN]);
@@ -523,11 +734,41 @@ mod tests {
             }
         }
         // The alias length is part of the identity, so an alias ending in
-        // what looks like tag bytes is a different identity.
+        // what looks like generation bytes is a different identity.
         let long_alias = [b"alias".as_slice(), &[1u8; GENERATION_LEN]].concat();
         assert_ne!(a.identity(&long_alias).unwrap(), id);
         assert_eq!(&id[GENERATION_LABEL.len()..][..4], &5u32.to_be_bytes());
         assert_eq!(a.as_bytes(), &[1; GENERATION_LEN]);
+    }
+
+    /// The key reference is the SHA-256 of the identity (an independent
+    /// computation through the same hash), and it moves with every input.
+    #[test]
+    fn a_key_reference_is_the_hash_of_the_identity_and_depends_on_every_input() {
+        use ic_core::traits::Digest;
+        let a = Generation::from_bytes([1; GENERATION_LEN]);
+        let r = a.key_ref(b"alias").unwrap();
+        let direct = ic_hash::Sha256::digest(&a.identity(b"alias").unwrap()).unwrap();
+        assert_eq!(&r[..], direct.as_ref());
+        assert_eq!(r, a.key_ref(b"alias").unwrap());
+        assert_ne!(r, a.key_ref(b"alias2").unwrap());
+        assert_ne!(
+            r,
+            Generation::from_bytes([2; GENERATION_LEN])
+                .key_ref(b"alias")
+                .unwrap()
+        );
+        for i in 0..GENERATION_LEN {
+            for bit in 0..8 {
+                let mut g = [1u8; GENERATION_LEN];
+                g[i] ^= 1 << bit;
+                assert_ne!(Generation::from_bytes(g).key_ref(b"alias").unwrap(), r);
+            }
+        }
+        assert_eq!(
+            TestSealer::new(b"alias").key_ref(),
+            &Generation::from_bytes(GEN0).key_ref(b"alias").unwrap()
+        );
     }
 
     #[test]
@@ -552,9 +793,12 @@ mod tests {
     }
 
     #[test]
-    fn the_header_iv_and_associated_data_length_are_all_authenticated() {
-        let p = prefix(SealAlgorithm::Aes256Gcm, &[9u8; 12]).unwrap();
+    fn the_header_key_reference_iv_and_associated_data_length_are_all_authenticated() {
+        let key_ref = [0x33u8; KEY_REF_LEN];
+        let p = prefix(SealAlgorithm::Aes256Gcm, &key_ref, &[9u8; 12]).unwrap();
         assert_eq!(&p[..8], b"IKSL\x01\x01\x0c\x00");
+        assert_eq!(&p[8..40], &key_ref);
+        assert_eq!(&p[40..], &[9u8; 12]);
         let a = gcm_aad(&p, b"ctx").unwrap();
         assert_eq!(&a[..PREFIX_LEN], &p);
         assert_eq!(&a[PREFIX_LEN..PREFIX_LEN + 4], &3u32.to_be_bytes());
@@ -563,6 +807,16 @@ mod tests {
         // caller concatenates.
         assert_ne!(gcm_aad(&p, b"ab").unwrap(), gcm_aad(&p, b"a").unwrap());
         assert!(gcm_aad(&p, &vec![0u8; MAX_AAD + 1]).is_err());
+        // A different key reference gives different associated data.
+        let q = prefix(SealAlgorithm::Aes256Gcm, &[0x34u8; KEY_REF_LEN], &[9u8; 12]).unwrap();
+        assert_ne!(gcm_aad(&p, b"").unwrap(), gcm_aad(&q, b"").unwrap());
+        // An IV that is not 12 bytes is the module's fault.
+        assert_eq!(
+            prefix(SealAlgorithm::Aes256Gcm, &key_ref, &[0u8; 11])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ProviderRefused
+        );
     }
 
     #[test]
@@ -572,14 +826,20 @@ mod tests {
         let mut v2 = sealed.clone();
         v2[4] = 2;
         assert_eq!(
-            parse(SealAlgorithm::Aes256Gcm, &v2).err().unwrap().kind(),
+            parse(SealAlgorithm::Aes256Gcm, s.key_ref(), &v2)
+                .err()
+                .unwrap()
+                .kind(),
             ErrorKind::Unsupported
         );
         for (i, b) in [(0usize, b'X'), (5, 2), (6, 16), (7, 1)] {
             let mut bad = sealed.clone();
             bad[i] = b;
             assert_eq!(
-                parse(SealAlgorithm::Aes256Gcm, &bad).err().unwrap().kind(),
+                parse(SealAlgorithm::Aes256Gcm, s.key_ref(), &bad)
+                    .err()
+                    .unwrap()
+                    .kind(),
                 ErrorKind::InvalidParameter,
                 "byte {i}"
             );

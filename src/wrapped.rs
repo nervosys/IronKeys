@@ -72,7 +72,9 @@
 //!
 //! # Blob format, version 1, scheme 2
 //!
-//! 140 bytes, all fixed-length:
+//! 140 bytes, all fixed-length. The wrapping key is named inside the sealed
+//! value, by the key reference [`crate::sealer`] puts in its header, so the
+//! blob has no key field of its own:
 //!
 //! | Offset | Length | Field |
 //! | --- | --- | --- |
@@ -81,12 +83,25 @@
 //! | 5 | 1 | kind, as in scheme 1 |
 //! | 6 | 1 | scheme: `0x02`, sealed by a [`SymmetricSealer`] |
 //! | 7 | 1 | reserved, `0x00` |
-//! | 8 | 32 | SHA-256 of the sealer's [`SymmetricSealer::key_identity`] |
-//! | 40 | 32 | the identity's public key (Ed25519 or X25519, raw) |
-//! | 72 | 68 | the seed, sealed in [`crate::sealer`]'s format (IV chosen by the module) |
+//! | 8 | 32 | the identity's public key (Ed25519 or X25519, raw) |
+//! | 40 | 100 | the seed, sealed in [`crate::sealer`]'s format (below) |
 //!
-//! The sealer's associated data is the 72-byte header, then the caller's
-//! context as a 32-bit big-endian length and its bytes, as in scheme 1.
+//! The sealed value, at offset 40, is `IKSL` version 1 for a 32-byte seed:
+//!
+//! | Blob offset | Length | Field |
+//! | --- | --- | --- |
+//! | 40 | 8 | `IKSL`, version `0x01`, algorithm `0x01`, IV length `0x0c`, reserved `0x00` |
+//! | 48 | 32 | key reference: SHA-256 of the sealer's `Generation::identity` |
+//! | 80 | 12 | IV, chosen by the module |
+//! | 92 | 32 | the seed, encrypted |
+//! | 124 | 16 | GCM tag |
+//!
+//! The sealer's associated data is the 40-byte blob header, then the caller's
+//! context as a 32-bit big-endian length and its bytes, as in scheme 1; the
+//! sealer adds its own 52-byte prefix, key reference included, to what GCM
+//! authenticates. Opening refuses a blob whose key reference is not the
+//! sealer's before the sealer is asked, so a blob of another key or
+//! generation causes no prompt.
 
 use crate::p256;
 use crate::sealer::{self, SealAlgorithm, SymmetricSealer};
@@ -111,13 +126,16 @@ pub const VERSION: u8 = 1;
 /// The length of a version-1 blob in scheme 1 (P-256 agreement).
 pub const BLOB_LEN: usize = 197;
 /// The length of a version-1 blob in scheme 2 (symmetric sealer).
-pub const SEALED_BLOB_LEN: usize = HEADER_LEN + SEALED_SEED_LEN;
+pub const SEALED_BLOB_LEN: usize = SEALED_HEADER_LEN + SEALED_SEED_LEN;
 /// The longest caller context accepted.
 pub const MAX_CONTEXT: usize = 1024;
 
 const SCHEME_AGREEMENT: u8 = 1;
 const SCHEME_SEALED: u8 = 2;
+/// The scheme-1 header: everything before the ephemeral public key.
 const HEADER_LEN: usize = 72;
+/// The scheme-2 header: everything before the sealed value.
+const SEALED_HEADER_LEN: usize = 40;
 const SEALED_SEED_LEN: usize = sealer::OVERHEAD + 32;
 const LABEL: &[u8] = b"ironkeys-wrapped-seed-v1";
 /// The Sealer's fixed nonce field. Each blob has its own key, so its single
@@ -174,18 +192,15 @@ fn wrapping_identity(wrapping: &dyn KeyAgreement) -> Result<([u8; 65], [u8; 32])
     Ok((point, id))
 }
 
-/// The SHA-256 of a sealer's key identity, after checking its algorithm.
-fn sealer_identity(sealer: &dyn SymmetricSealer) -> Result<[u8; 32]> {
+/// Refuse a sealer that is not AES-256-GCM.
+fn require_aes256gcm(sealer: &dyn SymmetricSealer) -> Result<()> {
     if sealer.algorithm() != SealAlgorithm::Aes256Gcm {
         return Err(Error::new(
             ErrorKind::Unsupported,
             "identity seeds are sealed only with AES-256-GCM",
         ));
     }
-    let digest = ic_hash::Sha256::digest(sealer.key_identity())?;
-    let mut id = [0u8; 32];
-    id.copy_from_slice(digest.as_ref());
-    Ok(id)
+    Ok(())
 }
 
 /// What a blob is wrapped by.
@@ -212,14 +227,6 @@ impl Wrapper {
         }
     }
 
-    /// The 32 bytes the header names the wrapping key by.
-    fn identity(&self) -> Result<[u8; 32]> {
-        match self {
-            Self::Agreement(k) => wrapping_identity(k.as_ref()).map(|(_, id)| id),
-            Self::Sealer(s) => sealer_identity(s.as_ref()),
-        }
-    }
-
     fn custody(&self) -> Custody {
         match self {
             Self::Agreement(k) => k.custody(),
@@ -228,31 +235,43 @@ impl Wrapper {
     }
 }
 
-fn header(
-    kind: IdentityKind,
-    scheme: u8,
-    wrap_id: &[u8; 32],
-    public: &[u8; 32],
-) -> [u8; HEADER_LEN] {
+/// The scheme-1 header.
+fn header(kind: IdentityKind, wrap_id: &[u8; 32], public: &[u8; 32]) -> [u8; HEADER_LEN] {
     let mut h = [0u8; HEADER_LEN];
-    h[..4].copy_from_slice(&MAGIC);
-    h[4] = VERSION;
-    h[5] = kind.byte();
-    h[6] = scheme;
-    h[7] = 0;
+    h[..8].copy_from_slice(&fixed_header(kind, SCHEME_AGREEMENT));
     h[8..40].copy_from_slice(wrap_id);
     h[40..72].copy_from_slice(public);
     h
 }
 
-fn aad(header: &[u8; HEADER_LEN], context: &[u8]) -> Result<Vec<u8>> {
+/// The scheme-2 header: no key field, because the sealed value names its
+/// key.
+fn sealed_header(kind: IdentityKind, public: &[u8; 32]) -> [u8; SEALED_HEADER_LEN] {
+    let mut h = [0u8; SEALED_HEADER_LEN];
+    h[..8].copy_from_slice(&fixed_header(kind, SCHEME_SEALED));
+    h[8..40].copy_from_slice(public);
+    h
+}
+
+/// The first eight bytes of every header.
+fn fixed_header(kind: IdentityKind, scheme: u8) -> [u8; 8] {
+    let mut h = [0u8; 8];
+    h[..4].copy_from_slice(&MAGIC);
+    h[4] = VERSION;
+    h[5] = kind.byte();
+    h[6] = scheme;
+    h[7] = 0;
+    h
+}
+
+fn aad(header: &[u8], context: &[u8]) -> Result<Vec<u8>> {
     if context.len() > MAX_CONTEXT {
         return Err(Error::new(
             ErrorKind::InvalidLength,
             "the wrapping context is at most 1024 bytes",
         ));
     }
-    let mut a = Vec::with_capacity(HEADER_LEN + 4 + context.len());
+    let mut a = Vec::with_capacity(header.len() + 4 + context.len());
     a.extend_from_slice(header);
     a.extend_from_slice(&(context.len() as u32).to_be_bytes());
     a.extend_from_slice(context);
@@ -307,7 +326,7 @@ fn seal(
 ) -> Result<[u8; BLOB_LEN]> {
     let (point, wrap_id) = wrapping_identity(wrapping)?;
     let public = kind.public_of(seed)?;
-    let h = header(kind, SCHEME_AGREEMENT, &wrap_id, &public);
+    let h = header(kind, &wrap_id, &public);
     let aad = aad(&h, context)?;
     let (eph_private, eph_public) = ephemeral(rng)?;
     let mut shared = Zeroizing::new([0u8; 32]);
@@ -326,23 +345,27 @@ fn seal(
 }
 
 /// Seal `seed` with `sealer`, returning a version-1, scheme-2 blob. The
-/// sealer chooses the IV.
+/// sealer chooses the IV and writes its own key reference.
 fn seal_sealed(
     sealer: &dyn SymmetricSealer,
     kind: IdentityKind,
     context: &[u8],
     seed: &[u8; 32],
 ) -> Result<Vec<u8>> {
-    let wrap_id = sealer_identity(sealer)?;
+    require_aes256gcm(sealer)?;
     let public = kind.public_of(seed)?;
-    let h = header(kind, SCHEME_SEALED, &wrap_id, &public);
+    let h = sealed_header(kind, &public);
     let aad = aad(&h, context)?;
     let sealed = sealer.seal(&aad, seed)?;
-    if sealed.len() != SEALED_SEED_LEN || sealer::parse(SealAlgorithm::Aes256Gcm, &sealed).is_err()
+    // The value must be in the sealed format and name this sealer's key: a
+    // sealer that writes another reference would produce a blob that its own
+    // `open` refuses.
+    if sealed.len() != SEALED_SEED_LEN
+        || sealer::parse(SealAlgorithm::Aes256Gcm, sealer.key_ref(), &sealed).is_err()
     {
         return Err(Error::new(
             ErrorKind::ProviderRefused,
-            "the sealer returned a value not in the sealed format",
+            "the sealer returned a value not in the sealed format, or for another key",
         ));
     }
     let mut blob = Vec::with_capacity(SEALED_BLOB_LEN);
@@ -363,7 +386,7 @@ pub fn sealed_seed(blob: &[u8]) -> Result<&[u8]> {
     {
         return Err(malformed("not a version-1, scheme-2 wrapped identity blob"));
     }
-    Ok(&blob[HEADER_LEN..])
+    Ok(&blob[SEALED_HEADER_LEN..])
 }
 
 /// A parsed blob, not yet unwrapped.
@@ -374,7 +397,7 @@ struct Parsed {
 }
 
 fn parse(blob: &[u8], kind: IdentityKind, wrapping: &Wrapper) -> Result<Parsed> {
-    if blob.len() < HEADER_LEN || blob[..4] != MAGIC {
+    if blob.len() < 8 || blob[..4] != MAGIC {
         return Err(malformed("not a wrapped identity blob"));
     }
     if blob[4] != VERSION {
@@ -402,19 +425,30 @@ fn parse(blob: &[u8], kind: IdentityKind, wrapping: &Wrapper) -> Result<Parsed> 
             "a wrapped identity blob is 197 bytes in scheme 1 and 140 in scheme 2",
         ));
     }
-    if wrapping.scheme() == SCHEME_SEALED
-        && sealer::parse(SealAlgorithm::Aes256Gcm, &blob[HEADER_LEN..]).is_err()
-    {
-        return Err(malformed("the sealed seed is not in the sealed format"));
-    }
-    let wrap_id = wrapping.identity()?;
-    // Public data; compared before any platform operation so that a blob for
-    // another key does not trigger an authentication prompt.
-    if blob[8..40] != wrap_id {
-        return Err(malformed("the blob was wrapped to a different key"));
-    }
     let mut public = [0u8; 32];
-    public.copy_from_slice(&blob[40..72]);
+    match wrapping {
+        Wrapper::Agreement(k) => {
+            // Public data; compared before any platform operation so that a
+            // blob for another key does not trigger an authentication prompt.
+            let (_, wrap_id) = wrapping_identity(k.as_ref())?;
+            if blob[8..40] != wrap_id {
+                return Err(malformed("the blob was wrapped to a different key"));
+            }
+            public.copy_from_slice(&blob[40..72]);
+        }
+        Wrapper::Sealer(s) => {
+            require_aes256gcm(s.as_ref())?;
+            // The sealed value names its key: refused here, before the
+            // sealer is asked, when it is for another key or generation, in
+            // another format, or not a sealed value at all.
+            sealer::parse(
+                SealAlgorithm::Aes256Gcm,
+                s.key_ref(),
+                &blob[SEALED_HEADER_LEN..],
+            )?;
+            public.copy_from_slice(&blob[8..40]);
+        }
+    }
     Ok(Parsed {
         blob: blob.to_vec(),
         kind,
@@ -430,12 +464,17 @@ fn unwrap_into(
     seed: &mut [u8; 32],
 ) -> Result<()> {
     let b = &parsed.blob;
-    let mut h = [0u8; HEADER_LEN];
-    h.copy_from_slice(&b[..HEADER_LEN]);
-    let aad = aad(&h, context)?;
     match wrapping {
-        Wrapper::Agreement(k) => unwrap_agreement(k.as_ref(), b, &h, &aad, seed)?,
-        Wrapper::Sealer(s) => unwrap_sealed(s.as_ref(), b, &aad, seed)?,
+        Wrapper::Agreement(k) => {
+            let mut h = [0u8; HEADER_LEN];
+            h.copy_from_slice(&b[..HEADER_LEN]);
+            let aad = aad(&h, context)?;
+            unwrap_agreement(k.as_ref(), b, &h, &aad, seed)?
+        }
+        Wrapper::Sealer(s) => {
+            let aad = aad(&b[..SEALED_HEADER_LEN], context)?;
+            unwrap_sealed(s.as_ref(), b, &aad, seed)?
+        }
     }
     // The header's public key is authenticated; a seed that does not match
     // it would mean a fault, and is refused.
@@ -458,7 +497,7 @@ fn unwrap_sealed(
     aad: &[u8],
     seed: &mut [u8; 32],
 ) -> Result<()> {
-    match sealer.open(aad, &b[HEADER_LEN..], seed) {
+    match sealer.open(aad, &b[SEALED_HEADER_LEN..], seed) {
         Ok(32) => Ok(()),
         Ok(_) => {
             seed.zeroize();
@@ -857,6 +896,7 @@ impl KeyAgreement for WrappedAgreement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sealer::Generation;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     /// A P-256 key-agreement key in memory, standing in for an Enclave or
@@ -1175,17 +1215,34 @@ mod tests {
         inner: crate::sealer::testing::TestSealer,
         opens: AtomicUsize,
         bad_seal: AtomicBool,
+        bad_ref: AtomicBool,
         short_open: AtomicBool,
     }
 
     impl Counting {
-        fn new(identity: &[u8]) -> Arc<Self> {
+        fn new(alias: &[u8]) -> Arc<Self> {
+            Self::wrap(crate::sealer::testing::TestSealer::new(alias))
+        }
+
+        fn with_generation(alias: &[u8], generation: Generation) -> Arc<Self> {
+            Self::wrap(crate::sealer::testing::TestSealer::with_generation(
+                alias, generation,
+            ))
+        }
+
+        fn wrap(inner: crate::sealer::testing::TestSealer) -> Arc<Self> {
             Arc::new(Self {
-                inner: crate::sealer::testing::TestSealer::new(identity),
+                inner,
                 opens: AtomicUsize::new(0),
                 bad_seal: AtomicBool::new(false),
+                bad_ref: AtomicBool::new(false),
                 short_open: AtomicBool::new(false),
             })
+        }
+
+        /// The same AES key under another key reference.
+        fn sibling_with_ref(&self, key_ref: [u8; sealer::KEY_REF_LEN]) -> Arc<Self> {
+            Self::wrap(self.inner.sibling_with_ref(key_ref))
         }
     }
 
@@ -1199,13 +1256,16 @@ mod tests {
         fn provider(&self) -> Provider {
             self.inner.provider()
         }
-        fn key_identity(&self) -> &[u8] {
-            self.inner.key_identity()
+        fn key_ref(&self) -> &[u8; sealer::KEY_REF_LEN] {
+            self.inner.key_ref()
         }
         fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
             let mut v = self.inner.seal(aad, plaintext)?;
             if self.bad_seal.load(Ordering::SeqCst) {
                 v[4] = 9;
+            }
+            if self.bad_ref.load(Ordering::SeqCst) {
+                v[8] ^= 1;
             }
             Ok(v)
         }
@@ -1230,7 +1290,16 @@ mod tests {
         assert_eq!(key.blob()[6], 2);
         assert_eq!(key.wrapping_custody(), Custody::Hardware);
         assert_eq!(key.custody(), Custody::Software);
-        assert_eq!(sealed_seed(key.blob()).unwrap(), &key.blob()[72..]);
+        assert_eq!(sealed_seed(key.blob()).unwrap(), &key.blob()[40..]);
+        // The table: public key at 8, then the sealed value, which names
+        // the key at blob offset 48 and carries the IV at 80.
+        assert_eq!(&key.blob()[8..40], key.raw_public_key());
+        assert_eq!(&key.blob()[40..48], b"IKSL\x01\x01\x0c\x00");
+        assert_eq!(&key.blob()[48..80], sealer.key_ref());
+        assert_eq!(
+            SEALED_HEADER_LEN + sealer::PREFIX_LEN + 32 + sealer::TAG_LEN,
+            140
+        );
         assert_eq!(sealer.opens.load(Ordering::SeqCst), 0);
 
         let mut sig = [0u8; 64];
@@ -1346,18 +1415,17 @@ mod tests {
         }
     }
 
-    /// Pins what a bare alias does: a key deleted and recreated under the
-    /// same alias keeps its identity, so an old blob passes the pre-check,
-    /// reaches the module (a prompt on a per-use key) and fails there.
+    /// A key replaced outside this crate (same alias, the old generation
+    /// still on record) keeps its key reference, so an old blob passes the
+    /// pre-check, reaches the module (a prompt on a per-use key) and fails
+    /// there. This is the documented limit, pinned.
     #[test]
-    fn a_recreated_key_under_a_bare_alias_is_asked_before_it_refuses() {
+    fn a_key_replaced_outside_the_crate_is_asked_before_it_refuses() {
         let old = Counting::new(b"alias");
         let key = WrappedSigner::generate_sealed(old.clone(), CONTEXT, CustodyPolicy::Any).unwrap();
-        // The blob names the key by SHA-256 of the bare alias, as it always
-        // has: blobs written before generations mean the same.
-        let digest = ic_hash::Sha256::digest(b"alias").unwrap();
-        assert_eq!(&key.blob()[8..40], digest.as_ref());
+        assert_eq!(&key.blob()[48..80], old.key_ref());
         let recreated = Counting::new(b"alias");
+        assert_eq!(recreated.key_ref(), old.key_ref());
         assert_eq!(
             unwrap_error(recreated.clone(), key.blob()),
             Ok(ErrorKind::AuthenticationFailed)
@@ -1365,24 +1433,23 @@ mod tests {
         assert_eq!(recreated.opens.load(Ordering::SeqCst), 1);
     }
 
-    /// With a generation in the identity, the same replacement is refused
-    /// before the sealer is asked, and a sealer of the same generation still
-    /// opens the blob.
+    /// The blob names its key by the reference inside the sealed value: the
+    /// same alias and generation open, another generation or alias is
+    /// refused before the sealer is asked.
     #[test]
     fn a_blob_names_the_key_generation_and_a_new_generation_is_refused_unasked() {
-        use crate::sealer::{GENERATION_LEN, Generation};
+        use crate::sealer::GENERATION_LEN;
         let g1 = Generation::from_bytes([7; GENERATION_LEN]);
         let g2 = Generation::from_bytes([8; GENERATION_LEN]);
-        let id1 = g1.identity(b"alias").unwrap();
-        let first = Counting::new(&id1);
+        let first = Counting::with_generation(b"alias", g1);
         let key =
             WrappedSigner::generate_sealed(first.clone(), CONTEXT, CustodyPolicy::Any).unwrap();
         assert_eq!(key.blob().len(), SEALED_BLOB_LEN);
-        let digest = ic_hash::Sha256::digest(&id1).unwrap();
-        assert_eq!(&key.blob()[8..40], digest.as_ref());
+        assert_eq!(&key.blob()[48..80], &g1.key_ref(b"alias").unwrap());
 
-        // Same alias, same generation (the app reopened the key): opens.
-        let same = Counting::new(&id1);
+        // Same alias, same generation (the app reopened the key): the
+        // sealer is asked.
+        let same = Counting::with_generation(b"alias", g1);
         assert_eq!(
             unwrap_error(same.clone(), key.blob()),
             Ok(ErrorKind::AuthenticationFailed)
@@ -1390,28 +1457,98 @@ mod tests {
         assert_eq!(same.opens.load(Ordering::SeqCst), 1);
 
         // Same alias, new generation: refused before any open.
-        let next = Counting::new(&g2.identity(b"alias").unwrap());
+        let next = Counting::with_generation(b"alias", g2);
         assert_eq!(
             unwrap_error(next.clone(), key.blob()),
             Err("refused at open")
         );
         assert_eq!(next.opens.load(Ordering::SeqCst), 0);
+        // Another alias, same generation.
+        let beside = Counting::with_generation(b"alias2", g1);
+        assert_eq!(
+            unwrap_error(beside.clone(), key.blob()),
+            Err("refused at open")
+        );
+        assert_eq!(beside.opens.load(Ordering::SeqCst), 0);
+    }
 
-        // A sealer with no generation (the bare alias) refuses it too, and
-        // the reverse: an old bare-alias blob is refused by a generation.
-        let bare = Counting::new(b"alias");
-        assert_eq!(
-            unwrap_error(bare.clone(), key.blob()),
-            Err("refused at open")
-        );
-        let old =
-            WrappedSigner::generate_sealed(bare.clone(), CONTEXT, CustodyPolicy::Any).unwrap();
-        let gen_sealer = Counting::new(&id1);
-        assert_eq!(
-            unwrap_error(gen_sealer.clone(), old.blob()),
-            Err("refused at open")
-        );
-        assert_eq!(gen_sealer.opens.load(Ordering::SeqCst), 0);
+    /// Every bit of the key reference inside a scheme-2 blob: flipped, the
+    /// blob is for another reference and the sealer is never asked; and
+    /// when the flipped reference is the sealer's own, GCM refuses, because
+    /// its associated data holds the reference the value was sealed with.
+    #[test]
+    fn a_flipped_key_reference_in_a_blob_is_refused_unasked_or_fails_authentication() {
+        let sealer = Counting::new(b"k");
+        let key =
+            WrappedSigner::generate_sealed(sealer.clone(), CONTEXT, CustodyPolicy::Any).unwrap();
+        for bit in 0..sealer::KEY_REF_LEN * 8 {
+            let mut blob = key.blob().to_vec();
+            blob[48 + bit / 8] ^= 1 << (bit % 8);
+            assert_eq!(
+                unwrap_error(sealer.clone(), &blob),
+                Err("refused at open"),
+                "bit {bit}"
+            );
+            let mut forged = [0u8; sealer::KEY_REF_LEN];
+            forged.copy_from_slice(&blob[48..80]);
+            let sibling = sealer.sibling_with_ref(forged);
+            assert_eq!(
+                unwrap_error(sibling.clone(), &blob),
+                Ok(ErrorKind::AuthenticationFailed),
+                "bit {bit}"
+            );
+            assert_eq!(sibling.opens.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(sealer.opens.load(Ordering::SeqCst), 0);
+    }
+
+    /// A blob in the layout of the unreleased drafts (a 72-byte header that
+    /// held a key hash, then an IKSL value with no key reference) is the same
+    /// 140 bytes, and is refused cleanly before the sealer is asked.
+    #[test]
+    fn a_blob_in_the_earlier_layout_is_refused_cleanly() {
+        let sealer = Counting::new(b"k");
+        let key =
+            WrappedSigner::generate_sealed(sealer.clone(), CONTEXT, CustodyPolicy::Any).unwrap();
+        let blob = key.blob();
+        let public = &blob[8..40];
+        let digest = ic_hash::Sha256::digest(b"k").unwrap();
+        let mut old = Vec::new();
+        old.extend_from_slice(&blob[..8]);
+        old.extend_from_slice(digest.as_ref());
+        old.extend_from_slice(public);
+        // The drafts' IKSL value: header, IV, ciphertext and tag.
+        old.extend_from_slice(&blob[40..48]);
+        old.extend_from_slice(&blob[80..]);
+        assert_eq!(old.len(), SEALED_BLOB_LEN);
+        assert_eq!(unwrap_error(sealer.clone(), &old), Err("refused at open"));
+        assert_eq!(sealer.opens.load(Ordering::SeqCst), 0);
+        // Not a sealed value at offset 40 either.
+        assert!(sealed_seed(&old).is_ok());
+        assert!(sealer::parse(SealAlgorithm::Aes256Gcm, sealer.key_ref(), &old[40..]).is_err());
+    }
+
+    /// The scheme-2 blob is 140 bytes, and the lengths in its table add up.
+    #[test]
+    fn the_scheme_2_lengths_match_the_table() {
+        assert_eq!(SEALED_HEADER_LEN, 40);
+        assert_eq!(SEALED_SEED_LEN, 100);
+        assert_eq!(SEALED_BLOB_LEN, 140);
+        assert_eq!(BLOB_LEN, 197);
+        let sealer = Counting::new(b"k");
+        let key = WrappedAgreement::generate_sealed(sealer, CONTEXT, CustodyPolicy::Any).unwrap();
+        assert_eq!(key.blob().len(), 140);
+        assert_eq!(&key.blob()[8..40], key.raw_public_key());
+        // Each blob shorter or longer by one byte is refused.
+        let sealer = Counting::new(b"k");
+        let b = key.blob().to_vec();
+        for bad in [&b[..139], &[b.as_slice(), &[0u8]].concat()[..]] {
+            assert!(
+                WrappedAgreement::open_sealed(sealer.clone(), bad, CONTEXT, CustodyPolicy::Any)
+                    .is_err()
+            );
+        }
+        assert_eq!(sealer.opens.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1461,6 +1598,17 @@ mod tests {
         bad.bad_seal.store(true, Ordering::SeqCst);
         assert_eq!(
             WrappedSigner::generate_sealed(bad, CONTEXT, CustodyPolicy::Any)
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::ProviderRefused
+        );
+        // A sealer that writes a reference other than its own would make
+        // blobs it cannot reopen, and is refused at generation.
+        let wrong = Counting::new(b"k");
+        wrong.bad_ref.store(true, Ordering::SeqCst);
+        assert_eq!(
+            WrappedSigner::generate_sealed(wrong, CONTEXT, CustodyPolicy::Any)
                 .err()
                 .unwrap()
                 .kind(),

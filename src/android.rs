@@ -2,7 +2,7 @@
 //!
 //! [`Keystore`] wraps the app's Java VM. [`create`] generates a key,
 //! [`AndroidSigner`] implements [`Signer`] and [`AndroidKeyAgreement`]
-//! implements [`KeyAgreement`] over one, [`create_sealer`] and
+//! implements [`KeyAgreement`] over one, [`create_sealer_generation`] and
 //! [`AndroidSealer`] do the same for an AES-256-GCM key behind
 //! [`SymmetricSealer`], [`report`] reads what the Keystore says about a key,
 //! and [`delete`] removes it. Keys are generated in the
@@ -14,11 +14,53 @@
 //! | [`Role::AgreeP256`] | ECDH P-256; usable as a [`crate::wrapped`] wrapping key | API 31+ (`PURPOSE_AGREE_KEY`) |
 //! | [`Role::SignEd25519`] | Ed25519, native | API 33+ |
 //! | [`Role::AgreeX25519`] | X25519, native | API 33+ |
-//! | [`Role::SealAes256Gcm`] | AES-256-GCM, IV chosen by the Keystore, for [`AndroidSealer`] | API 30+ |
+//! | [`Role::SealAes256Gcm`] | AES-256-GCM, IV chosen by the Keystore, for [`AndroidSealer`] (made by [`create_sealer_generation`]) | API 30+ |
 //!
 //! The provider's minimum is API 30 (Android 11), the first level with
 //! `setUserAuthenticationParameters`, which the access policies need. Below
 //! it [`Keystore::new`] refuses with [`OpenError::Unsupported`].
+//!
+//! # Quickstart: a sealer key and its generation
+//!
+//! A Keystore AES key carries no application data, so a key deleted and
+//! recreated under the same alias cannot be told from the old one by the key
+//! itself. The application therefore keeps a [`Generation`] beside the alias.
+//! Creating a sealer key returns it; opening one needs it; every sealed
+//! value carries a reference derived from both, and `open` refuses a value of
+//! another key or generation **before** the Keystore is asked, so before any
+//! prompt. There is no sealer without a generation.
+//!
+//! ```ignore
+//! use ironkeys::access::AccessPolicy;
+//! use ironkeys::android::{create_sealer_generation, AndroidSealer, StrongBox};
+//! use ironkeys::declared::KeystoreValidation;
+//! use ironkeys::sealer::Generation;
+//! use ironkeys::{CustodyPolicy, SymmetricSealer};
+//!
+//! // 1. Create. This replaces any key under the alias, and returns the
+//! //    report and a fresh generation.
+//! let (report, generation) = create_sealer_generation(
+//!     &keystore, "chat-seed", &AccessPolicy::user_presence(),
+//!     StrongBox::Prefer, KeystoreValidation::NONE, CustodyPolicy::Any,
+//! )?;
+//!
+//! // 2. Store the generation beside the alias, in the app's own storage.
+//! //    This crate keeps no state; a lost generation cannot be rebuilt.
+//! save("chat-seed.generation", generation.as_bytes());
+//!
+//! // 3. Open takes both. Later runs read the stored bytes back.
+//! let generation = Generation::from_bytes(load("chat-seed.generation"));
+//! let sealer = AndroidSealer::open_generation(
+//!     &keystore, "chat-seed", generation,
+//!     KeystoreValidation::NONE, CustodyPolicy::Any,
+//! )?;
+//! let sealed = sealer.seal(b"context", b"a 32-byte database key.........")?;
+//! ```
+//!
+//! On a per-use key, `seal` and `open` are refused and each operation is
+//! prepared first; see "User authentication" below. What this does and does
+//! not close is in [`Generation`] and in `docs/DESIGN.md`, "Replacing a
+//! sealer key under the same alias".
 //!
 //! # What an app passes in
 //!
@@ -367,7 +409,7 @@ fn is_unsupported(e: &JniError) -> bool {
 
 /// Generate a non-exportable key under `alias` for `role`, and return its
 /// public key (DER `SubjectPublicKeyInfo`) and what the Keystore reports
-/// about it. For an AES key use [`create_sealer`].
+/// about it. For an AES key use [`create_sealer_generation`].
 ///
 /// `access` is the caller's choice; see [`AccessPolicy::user_presence`] for
 /// the named preset and its trade-off. Creating a key that requires user
@@ -398,52 +440,30 @@ pub fn create(
     policy: CustodyPolicy,
 ) -> std::result::Result<(Vec<u8>, KeyReport), OpenError> {
     if role == Role::SealAes256Gcm {
-        return Err(OpenError::Input("an AES key is made with create_sealer"));
+        return Err(OpenError::Input(
+            "an AES key is made with create_sealer_generation",
+        ));
     }
     create_key(keystore, alias, role, access, strongbox, validation, policy)
 }
 
 /// Generate a non-exportable AES-256-GCM key under `alias` for
-/// [`AndroidSealer`], and return what the Keystore reports about it. The
-/// rules are those of [`create`]: custody from `KeyInfo`, declarations by
-/// level, the policy checked before and after, the authentication checked
-/// as applied, and a refused key deleted. Cipher operations can be
-/// authenticated per use on every supported Android version.
+/// [`AndroidSealer`], and return what the Keystore reports about it and a
+/// fresh [`Generation`] naming this key. The rules are those of [`create`]:
+/// custody from `KeyInfo`, declarations by level, the policy checked before
+/// and after, the authentication checked as applied, and a refused key
+/// deleted. Cipher operations can be authenticated per use on every
+/// supported Android version.
 ///
-/// A key made here is named by its alias alone, so one replaced under the
-/// same alias has the same [`SymmetricSealer::key_identity`] and an old
-/// wrapped blob is refused only after the user is prompted. Use
-/// [`create_sealer_generation`] to name each generation.
-pub fn create_sealer(
-    keystore: &Keystore,
-    alias: &str,
-    access: &AccessPolicy,
-    strongbox: StrongBox,
-    validation: KeystoreValidation,
-    policy: CustodyPolicy,
-) -> std::result::Result<KeyReport, OpenError> {
-    create_key(
-        keystore,
-        alias,
-        Role::SealAes256Gcm,
-        access,
-        strongbox,
-        validation,
-        policy,
-    )
-    .map(|(_, report)| report)
-}
-
-/// [`create_sealer`], and a fresh [`Generation`] for the new key, drawn from
-/// IronCrypto's `Rng::from_os()` before the Keystore is touched.
-///
-/// The Keystore keeps no application data with an AES key, so **the caller
-/// must store the generation** (in the app's own storage, with whatever else
-/// it keeps for the key) and pass it to [`AndroidSealer::open_generation`].
-/// Replacing a key under an existing alias through this function gives the
-/// replacement a new generation, so a blob sealed under the old key is
-/// refused before the Keystore is asked; a key replaced any other way, or a
-/// lost record, is not covered (see [`Generation`]).
+/// The generation is drawn from IronCrypto's `Rng::from_os()` before the
+/// Keystore is touched. The Keystore keeps no application data with an AES
+/// key, so **the caller must store the generation** (in the app's own
+/// storage, with whatever else it keeps for the key) and pass it to
+/// [`AndroidSealer::open_generation`]. Replacing a key under an existing
+/// alias through this function gives the replacement a new generation, so a
+/// value sealed under the old key is refused before the Keystore is asked,
+/// and so before any prompt; a key replaced any other way, or a lost record,
+/// is not covered (see [`Generation`]).
 pub fn create_sealer_generation(
     keystore: &Keystore,
     alias: &str,
@@ -454,7 +474,15 @@ pub fn create_sealer_generation(
 ) -> std::result::Result<(KeyReport, Generation), OpenError> {
     let generation = Generation::draw()
         .map_err(|_| OpenError::Input("the operating system gave no random bytes"))?;
-    let report = create_sealer(keystore, alias, access, strongbox, validation, policy)?;
+    let (_, report) = create_key(
+        keystore,
+        alias,
+        Role::SealAes256Gcm,
+        access,
+        strongbox,
+        validation,
+        policy,
+    )?;
     Ok((report, generation))
 }
 
@@ -1092,36 +1120,28 @@ impl KeyAgreement for PreparedAgreement {
 ///
 /// The Keystore chooses every IV (`setRandomizedEncryptionRequired(true)`;
 /// a caller-chosen GCM IV is refused when encrypting). The sealed format is
-/// [`crate::sealer`]'s version 1. The AES key never leaves the Keystore; the
-/// plaintext is in this process before sealing and after opening.
+/// [`crate::sealer`]'s version 1, whose header carries this sealer's key
+/// reference. The AES key never leaves the Keystore; the plaintext is in this
+/// process before sealing and after opening.
 pub struct AndroidSealer {
     keystore: Arc<Inner>,
     alias: String,
-    /// What `key_identity` returns: the alias, or the alias in a generation.
-    identity: Vec<u8>,
-    generation: Option<Generation>,
+    /// The reference every value this sealer writes carries, and every value
+    /// it reads must: the hash of the alias in the generation.
+    key_ref: [u8; sealer::KEY_REF_LEN],
+    generation: Generation,
     report: KeyReport,
 }
 
 impl AndroidSealer {
-    /// Open the AES key under `alias`, made by [`create_sealer`]. The
-    /// declaration and policy rules are [`AndroidSigner::open`]'s. Its
-    /// [`key_identity`](SymmetricSealer::key_identity) is the alias alone,
-    /// as it was before generations existed.
-    pub fn open(
-        keystore: &Keystore,
-        alias: &str,
-        validation: KeystoreValidation,
-        policy: CustodyPolicy,
-    ) -> std::result::Result<Self, OpenError> {
-        Self::open_as(keystore, alias, None, validation, policy)
-    }
-
-    /// Open the AES key under `alias` as generation `generation`, the one
-    /// [`create_sealer_generation`] returned and the caller stored. The
-    /// Keystore cannot confirm the generation (see [`Generation`]); the
-    /// sealer's identity names it, so scheme-2 blobs of another generation
-    /// are refused before a prompt.
+    /// Open the AES key under `alias`, made by [`create_sealer_generation`],
+    /// as generation `generation`: the one that call returned and the caller
+    /// stored. The declaration and policy rules are [`AndroidSigner::open`]'s.
+    ///
+    /// The Keystore cannot confirm the generation (see [`Generation`]); the
+    /// sealer's key reference names it, so a value sealed under another key
+    /// or generation is refused before the Keystore is asked, and so before
+    /// any prompt.
     pub fn open_generation(
         keystore: &Keystore,
         alias: &str,
@@ -1129,34 +1149,21 @@ impl AndroidSealer {
         validation: KeystoreValidation,
         policy: CustodyPolicy,
     ) -> std::result::Result<Self, OpenError> {
-        Self::open_as(keystore, alias, Some(generation), validation, policy)
-    }
-
-    fn open_as(
-        keystore: &Keystore,
-        alias: &str,
-        generation: Option<Generation>,
-        validation: KeystoreValidation,
-        policy: CustodyPolicy,
-    ) -> std::result::Result<Self, OpenError> {
+        let key_ref = generation
+            .key_ref(alias.as_bytes())
+            .map_err(|_| OpenError::Input("the alias is too long"))?;
         let (_, report) = open(keystore, alias, Role::SealAes256Gcm, validation, policy)?;
-        let identity = match &generation {
-            None => alias.as_bytes().to_vec(),
-            Some(g) => g
-                .identity(alias.as_bytes())
-                .map_err(|_| OpenError::Input("the alias is too long"))?,
-        };
         Ok(Self {
             keystore: keystore.inner.clone(),
             alias: alias.to_owned(),
-            identity,
+            key_ref,
             generation,
             report,
         })
     }
 
-    /// The generation this sealer was opened as, if any.
-    pub fn generation(&self) -> Option<Generation> {
+    /// The generation this sealer was opened as.
+    pub fn generation(&self) -> Generation {
         self.generation
     }
 
@@ -1179,8 +1186,11 @@ impl AndroidSealer {
     /// its IV, and return it as a [`PreparedOpen`] that opens only that
     /// value. A malformed value is refused before the Keystore is asked.
     pub fn prepare_open(&self, sealed: &[u8]) -> std::result::Result<PreparedOpen, OpenError> {
-        let parsed = sealer::parse(SealAlgorithm::Aes256Gcm, sealed)
-            .map_err(|_| OpenError::Input("not a sealed value this version opens"))?;
+        let parsed = sealer::parse(SealAlgorithm::Aes256Gcm, &self.key_ref, sealed).map_err(|_| {
+            OpenError::Input(
+                "not a sealed value this version opens, or one sealed under another key or generation",
+            )
+        })?;
         let env = self.keystore.vm.attach()?;
         let op = env.prepare_decrypt(&self.alias, parsed.iv())?;
         Ok(PreparedOpen(self.prepared(op, Some(parsed.prefix))))
@@ -1189,7 +1199,7 @@ impl AndroidSealer {
     fn prepared(&self, op: Operation, prefix: Option<[u8; sealer::PREFIX_LEN]>) -> Prepared {
         Prepared {
             keystore: self.keystore.clone(),
-            identity: self.identity.clone(),
+            key_ref: self.key_ref,
             provider: self.report.provider,
             op: OneShot::new(op),
             prefix,
@@ -1201,12 +1211,13 @@ impl AndroidSealer {
 fn seal_with(
     env: &ironkeys_android::Env<'_>,
     op: &Operation,
+    key_ref: &[u8; sealer::KEY_REF_LEN],
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>> {
     sealer::check_plaintext(plaintext)?;
     let iv = env.operation_iv(op).map_err(device_error)?;
-    let prefix = sealer::prefix(SealAlgorithm::Aes256Gcm, &iv)?;
+    let prefix = sealer::prefix(SealAlgorithm::Aes256Gcm, key_ref, &iv)?;
     let aad = sealer::gcm_aad(&prefix, aad)?;
     let body = env
         .finish_cipher(op, &aad, plaintext)
@@ -1252,8 +1263,8 @@ impl SymmetricSealer for AndroidSealer {
         self.report.provider
     }
 
-    fn key_identity(&self) -> &[u8] {
-        &self.identity
+    fn key_ref(&self) -> &[u8; sealer::KEY_REF_LEN] {
+        &self.key_ref
     }
 
     /// Seal in one step; a per-use key is refused with `ProviderRefused`:
@@ -1265,13 +1276,14 @@ impl SymmetricSealer for AndroidSealer {
         }
         let env = self.keystore.vm.attach().map_err(jni_error)?;
         let op = env.prepare_encrypt(&self.alias).map_err(device_error)?;
-        seal_with(&env, &op, aad, plaintext)
+        seal_with(&env, &op, &self.key_ref, aad, plaintext)
     }
 
     /// Open in one step; a per-use key is refused with `ProviderRefused`:
     /// use [`AndroidSealer::prepare_open`].
     fn open(&self, aad: &[u8], sealed: &[u8], out: &mut [u8]) -> Result<usize> {
-        let parsed = sealer::parse(SealAlgorithm::Aes256Gcm, sealed)?;
+        // The key reference is checked here, before the Keystore is asked.
+        let parsed = sealer::parse(SealAlgorithm::Aes256Gcm, &self.key_ref, sealed)?;
         if self.report.per_use {
             return Err(needs_prepared_operation());
         }
@@ -1286,7 +1298,7 @@ impl SymmetricSealer for AndroidSealer {
 /// The parts the two prepared cipher operations share.
 struct Prepared {
     keystore: Arc<Inner>,
-    identity: Vec<u8>,
+    key_ref: [u8; sealer::KEY_REF_LEN],
     provider: Provider,
     op: OneShot,
     /// For an open, the header and IV of the value it was prepared for.
@@ -1344,15 +1356,15 @@ impl SymmetricSealer for PreparedSeal {
         self.0.provider
     }
 
-    fn key_identity(&self) -> &[u8] {
-        &self.0.identity
+    fn key_ref(&self) -> &[u8; sealer::KEY_REF_LEN] {
+        &self.0.key_ref
     }
 
     fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
         sealer::check_plaintext(plaintext)?;
         let op = self.0.op.take()?;
         let env = self.0.keystore.vm.attach().map_err(jni_error)?;
-        seal_with(&env, &op, aad, plaintext)
+        seal_with(&env, &op, &self.0.key_ref, aad, plaintext)
     }
 
     fn open(&self, _aad: &[u8], _sealed: &[u8], _out: &mut [u8]) -> Result<usize> {
@@ -1373,8 +1385,8 @@ impl SymmetricSealer for PreparedOpen {
         self.0.provider
     }
 
-    fn key_identity(&self) -> &[u8] {
-        &self.0.identity
+    fn key_ref(&self) -> &[u8; sealer::KEY_REF_LEN] {
+        &self.0.key_ref
     }
 
     fn seal(&self, _aad: &[u8], _plaintext: &[u8]) -> Result<Vec<u8>> {
@@ -1382,7 +1394,7 @@ impl SymmetricSealer for PreparedOpen {
     }
 
     fn open(&self, aad: &[u8], sealed: &[u8], out: &mut [u8]) -> Result<usize> {
-        let parsed = sealer::parse(SealAlgorithm::Aes256Gcm, sealed)?;
+        let parsed = sealer::parse(SealAlgorithm::Aes256Gcm, &self.0.key_ref, sealed)?;
         if self.0.prefix != Some(parsed.prefix) {
             return Err(prepared_for_other());
         }
