@@ -24,7 +24,7 @@ not use the `ironkeys` interface or providers yet.
 | --- | --- |
 | `Signer` (re-exported from IronCrypto's `ic_core::sig`) | Sign with a key wherever it lives |
 | `KeyAgreement` | ECDH with a key wherever it lives; returns the raw shared secret |
-| `SymmetricSealer` (feature `std`) | Seal and open short secrets with an AEAD key a platform holds; `custody()` is where the symmetric key lives; versioned sealed format |
+| `SymmetricSealer` (feature `std`) | Seal and open short secrets with an AEAD key a platform holds; `custody()` is where the symmetric key lives; versioned sealed format with a 32-byte key reference in its header |
 | `Provider`, `ProviderKind` | Describe a configured backend: custody class, exportability, declared validation |
 | `Validation` | What an operator declares about a module's FIPS 140 validation |
 | `CustodyPolicy` | Which providers a host accepts: any, non-exportable, hardware, or declared-validated |
@@ -34,7 +34,7 @@ not use the `ironkeys` interface or providers yet.
 | `kms` (feature `kms`) | `KmsSigner` and `KmsKeyAgreement`: P-384 keys that stay in AWS KMS, named by exact key ARN |
 | `cng` (feature `cng`, Windows) | `CngSigner`, `CngKeyAgreement`, `create` and `delete`: P-384 keys persisted in the TPM by the Microsoft Platform Crypto Provider |
 | `apple` (feature `apple`, iOS 13+ and macOS 10.15+) | `AppleSigner`, `AppleKeyAgreement`, `create` and `delete`: P-256 keys in the Secure Enclave (hardware) or the Keychain (software); `store_blob` and `load_blob` keep a wrapped identity in the Keychain |
-| `android` (feature `android`, API 30+) | `Keystore`, `AndroidSigner`, `AndroidKeyAgreement`, `create`, `report` and `delete`: non-exportable P-256 keys, and on API 33+ native Ed25519 and X25519 keys, in the Android Keystore, with custody read from each key's `KeyInfo`; `create_sealer` and `AndroidSealer`: an AES-256-GCM Keystore key as a `SymmetricSealer`, the IV chosen by the Keystore; a key is named by its alias, so one recreated under the same alias is told apart only if the app stores the `Generation` from `create_sealer_generation` (the Keystore cannot hold it; see `docs/DESIGN.md`); `prepare` methods for keys that ask on every use |
+| `android` (feature `android`, API 30+) | `Keystore`, `AndroidSigner`, `AndroidKeyAgreement`, `create`, `report` and `delete`: non-exportable P-256 keys, and on API 33+ native Ed25519 and X25519 keys, in the Android Keystore, with custody read from each key's `KeyInfo`; `create_sealer_generation` and `AndroidSealer`: an AES-256-GCM Keystore key as a `SymmetricSealer`, the IV chosen by the Keystore. Creating returns the report and a `Generation`; the app stores it beside the alias and opening takes both. Every sealed value carries a key reference derived from them, so a value of another key or generation is refused before the Keystore is asked, and so before any prompt (the Keystore cannot hold the generation; see `docs/DESIGN.md`); `prepare` methods for keys that ask on every use |
 | `wrapped` (feature `wrapped`, implied by `apple` and `android`) | `WrappedSigner` (Ed25519) and `WrappedAgreement` (X25519): a seed kept sealed to a platform P-256 agreement key (Apple) or by a `SymmetricSealer` (Android), and unwrapped into memory for one operation at a time. Software custody |
 | `access` (with `apple` or `android`) | `AccessPolicy`: the user authentication a new mobile key requires, chosen by the caller, with the named preset `AccessPolicy::user_presence()`, which asks on every use |
 

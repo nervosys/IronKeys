@@ -126,7 +126,7 @@ signing.
      IronKeys shows no prompt: for a per-use key it prepares each operation
      and the app authenticates its `CryptoObject` with `BiometricPrompt`
      (see "Per-use authentication and hardware sealing on mobile"). An
-     AES-256-GCM key (`create_sealer`, `AndroidSealer`) implements
+     AES-256-GCM key (`create_sealer_generation`, `AndroidSealer`) implements
      `SymmetricSealer`. The app passes
      the `JavaVM` and `Context` from `ndk-context` or `android-activity`. Built for
      `x86_64-linux-android` and `aarch64-linux-android`; never run. The
@@ -259,15 +259,49 @@ inside `SecKeyCopyKeyExchangeResult`, so no two-phase flow is needed there.
 
 ### Replacing a sealer key under the same alias
 
-A wrapped blob (scheme 2) names its key by the SHA-256 of
-`SymmetricSealer::key_identity`. For `AndroidSealer::open` that identity is
-the alias, which names a slot, not a key. If the key is deleted (or
+An Android alias names a slot, not a key. If the key is deleted (or
 invalidated, for example by a biometric enrollment change on a key made with
-`BiometryCurrentSet`) and recreated under the same alias, an old blob still
-matches, so on a per-use key the app shows a `BiometricPrompt` and the open
-then fails with `AuthenticationFailed`. Nothing is opened that should not
-be; the cost is a needless prompt. A raw IKSL value is worse off only in
-that its version-1 header names no key at all, so there is no pre-check.
+`BiometryCurrentSet`) and recreated under the same alias, nothing in the
+Keystore tells the new key from the old. Without more, an old sealed value
+would pass every check, a per-use key would show a `BiometricPrompt`, and the
+open would then fail with `AuthenticationFailed`. Nothing is opened that
+should not be; the cost is a needless prompt.
+
+IronKeys closes that for every key it creates, by making a generation
+mandatory (owner decisions, 2026-12-03):
+
+- **One way to create, one way to open.** `android::create_sealer_generation`
+  draws a `sealer::Generation` and returns it with the report;
+  `AndroidSealer::open_generation` takes the alias and that generation.
+  There is no sealer without one. (`create_sealer` and `AndroidSealer::open`,
+  which named a key by its bare alias, are removed, not deprecated.)
+- **A key reference in every sealed value.** The IKSL header carries
+  SHA-256 of `Generation::identity(alias)`, a labelled, length-prefixed
+  encoding of the alias and the generation. `open` compares it with the
+  sealer's own reference before the Keystore is asked, so a value for
+  another key or generation is refused with `InvalidParameter` before any
+  prompt. This holds for a raw IKSL value as much as for a scheme-2 blob,
+  and for `AndroidSealer::prepare_open`.
+- **GCM binds it.** The associated data is the whole 52-byte prefix, key
+  reference included, so the reference cannot be edited into another one
+  that a replacement key would accept.
+- **The application stores the generation.** IronKeys has no storage and
+  keeps no state; the app keeps the 16 bytes beside the alias, as it keeps
+  anything else it needs to find the key.
+
+The key reference is the full 32-byte SHA-256, not a truncation, because 16
+bytes saved per value buy nothing here. It is a pre-check only (public, and
+authenticated afterwards by GCM). Two keys share a reference only through a
+SHA-256 collision, and even then the result is the prompt the check exists to
+save, never a wrong opening.
+
+The formats were redefined in place: IKSL and scheme 2 had not been released
+(the last crate release is 0.2.0) and nothing had been sealed on a device, so
+there is no version 2 and no reader for the drafts' layout. A value in that
+layout is refused with `InvalidParameter` before the Keystore is asked (its
+bytes 8 to 40 are not this sealer's reference); a draft scheme-2 blob, which
+happens to be the same 140 bytes, is refused because offset 40 holds no IKSL
+magic.
 
 **What the Android API offers for binding a tag to the key.** None of it
 fits an AES key:
@@ -292,52 +326,44 @@ fits an AES key:
   precision nor that a date in the distant past is accepted unchanged, and
   it would abuse a validity field. Not used; it could be tested on a device.
 
-So the tag **cannot be bound to the Keystore key**. What this crate offers
-is a record the application keeps beside the key:
-
-- `sealer::Generation` is 16 bytes from IronCrypto's `Rng::from_os()`.
-  `android::create_sealer_generation` draws one before touching the
-  Keystore and returns it; the app stores it. `AndroidSealer::open_generation`
-  takes it back, and `key_identity` becomes a labelled, length-prefixed
-  encoding of the alias and the generation.
-- `create_sealer` and `AndroidSealer::open` are unchanged: identity is the
-  bare alias, and every blob written so far means what it did. A sealer of
-  one kind refuses the other kind's blobs at the pre-check (before any
-  prompt); an old blob is not read as belonging to a generation.
+So the generation **cannot be bound to the Keystore key**. What this crate
+offers is a record the application keeps beside the key, folded into every
+value the key seals.
 
 | Failure | Closed? |
 | --- | --- |
-| Key replaced through `create_sealer_generation`, new generation stored, old scheme-2 blob arrives | Yes: refused at open, before the Keystore, no prompt |
+| Key replaced through `create_sealer_generation`, new generation stored, an old value (raw IKSL or scheme-2 blob) arrives | Yes: refused at open, before the Keystore, no prompt |
 | Key invalidated, then recreated through `create_sealer_generation` | Yes, as above |
 | Key replaced by other code calling the Keystore under the alias, old generation still on record | No: prompt, then `AuthenticationFailed` |
-| Application loses the stored generation | Not recoverable by this crate; the key and blobs are intact, but the identity cannot be rebuilt |
-| Raw IKSL values | No pre-check in version 1 (no key field). The caller keeps `key_identity` beside the value |
+| Application loses the stored generation | Not recoverable by this crate; the key and values are intact, but the reference cannot be rebuilt, so every value is refused |
 | An attacker who can run code in the app | Not a goal: such code can use the key through the Keystore anyway |
 
-Not changed: the IKSL version-1 and scheme-2 formats. Putting the
-generation in the IKSL header would be a new IKSL version and, since a
-scheme-2 blob embeds an IKSL value, a new blob length.
-
-Unverified without a device: that `create_sealer` replaces an existing alias
-(the Keystore's documented replacement behaviour is relied on, as before),
-and the whole Android path is compile-checked only.
+Unverified without a device: that `create_sealer_generation` replaces an
+existing alias (the Keystore's documented replacement behaviour is relied
+on), that the pre-check in `AndroidSealer::open` and `prepare_open` runs
+before a prompt on a real per-use key (it is plain code ahead of the first
+JNI call, and the same function is tested on the host), and the whole Android
+path, which is compile-checked only.
 
 ### Symmetric sealer
 
 `SymmetricSealer` (`src/sealer.rs`) seals and opens short secrets with an
 AEAD key that a platform holds; `custody()` is where the symmetric key
 lives. The plaintext is in process memory before sealing and after opening.
-`android::create_sealer` and `AndroidSealer` implement it with an
+`android::create_sealer_generation` and `AndroidSealer` implement it with an
 AES-256-GCM Keystore key under the same rules as the asymmetric keys:
 custody from `KeyInfo`, declarations by level, the policy rechecked after
 generation with the key deleted on refusal, and per-use authentication
 through a `Cipher` CryptoObject. The Keystore chooses every IV. The sealed
-format is versioned (`IKSL`, version 1) and binds the header, the IV and
-the caller's associated data; a failed open leaves no plaintext in the
+format is versioned (`IKSL`, version 1) and carries a 32-byte key reference;
+it binds the header, the key reference, the IV and the caller's associated
+data; a failed open leaves no plaintext in the
 output. There is no Apple implementation: the Secure Enclave holds P-256
 keys only. The format is tested by property and break tests (round trip,
 every byte flipped, wrong associated data, wrong key, version refusal,
-output wiping), not by invented vectors; AES-GCM itself is IronCrypto's and
+output wiping, a value for another key reference refused with no call to the
+key, a flipped bit in the reference refused or failing authentication, the
+earlier layout refused, lengths against the table), not by invented vectors; AES-GCM itself is IronCrypto's and
 the Keystore's.
 
 ### Apple
@@ -498,6 +524,10 @@ members of it.
   parser, or extracting the fields without building a tree, would close this.
 - **Attestation.** TPM key attestation verification is not custody. It could
   live here, in IronPKI, or stay in IPG.
+- **Where the generation is stored.** The application's, not IronKeys'. It is
+  16 public bytes kept beside the alias; IronPrivacyGuard's key-reference
+  files and other consumers' storage are where an app would put it, and none
+  of that is this crate's.
 - **Symmetric sealing in hardware.** Done: `SymmetricSealer` and the
   Android `AndroidSealer`; see "Per-use authentication and hardware sealing
   on mobile". No Apple implementation exists or is planned (the Enclave

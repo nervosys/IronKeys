@@ -2,14 +2,28 @@
 
 ## Unreleased
 
-- `sealer::Generation` and `android::create_sealer_generation`,
-  `AndroidSealer::open_generation`: a 16-byte tag, drawn from IronCrypto's
-  `Rng::from_os()`, that the app stores and that `key_identity` then
-  includes, so a scheme-2 blob sealed before a key was replaced is refused
-  before any prompt. The Keystore cannot hold the tag (no API stores
-  application data with an AES key), so a key replaced outside this crate or
-  a lost tag is not covered; `docs/DESIGN.md` has the table. `create_sealer`,
-  `AndroidSealer::open`, IKSL version 1 and scheme-2 blobs are unchanged.
+- A key reference in every sealed value, and a mandatory generation for
+  Android sealer keys (owner decisions of 2026-12-03; `docs/DESIGN.md`,
+  "Replacing a sealer key under the same alias"):
+  - `sealer::Generation`: 16 bytes drawn from IronCrypto's `Rng::from_os()`
+    that the app stores beside the alias. `android::create_sealer_generation`
+    creates the key and returns the report and the generation;
+    `AndroidSealer::open_generation` takes the alias and the generation.
+    **Removed** (never released): `create_sealer`, `AndroidSealer::open`,
+    `SymmetricSealer::key_identity`. The trait now has `key_ref()`, the
+    SHA-256 of `Generation::identity(alias)`.
+  - IKSL version 1 now carries that 32-byte key reference at offset 8, so the
+    IV moves to offset 40 and the overhead is 68 bytes. `open` refuses a
+    value for another key or generation with `InvalidParameter` before the
+    Keystore is asked, so before any prompt, for raw IKSL values, scheme-2
+    blobs and `prepare_open`. The GCM associated data covers the whole 52-byte
+    prefix, key reference included. A key replaced outside this crate, or a
+    lost generation, is not covered (`docs/DESIGN.md` has the table).
+  - Scheme-2 blobs drop their own key hash (the sealed value names its key):
+    a 40-byte header, then the 100-byte IKSL value; still 140 bytes.
+  - IKSL and scheme 2 were unreleased, so both are redefined in place, with
+    no version bump and no reader for the earlier layout; values in it are
+    refused cleanly.
 - Per-use authentication and hardware sealing on mobile (owner decisions of
   2026-12-03; `docs/DESIGN.md`):
   - `AccessPolicy::user_presence()` now asks on **every use**, on both
