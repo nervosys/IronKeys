@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- `ironkeys-kms`: the TLS handshake to AWS follows the stack's default,
+  CNSA first (owner decisions D5 and D5a of 2026-12-03):
+  - groups SecP384r1MLKEM1024, X25519MLKEM768, then classical P-384, X25519
+    and P-256; key shares for both hybrids in the first flight;
+    AES-256-GCM, then ChaCha20-Poly1305; no AES-128. It was
+    X25519MLKEM768, X25519, P-256 and P-384 with AES-128 allowed.
+  - FIPS mode: SecP384r1MLKEM1024, then P-384, AES-256-GCM only. It was
+    P-384 and P-256, classical only, with AES-128 allowed. P-256 and AES-128
+    are no longer offered.
+  - `Transport`, from `Client::last_transport` and from
+    `KmsSigner::last_transport` and `KmsKeyAgreement::last_transport`,
+    records each request's group and suite. `Transport::diagnostic`
+    explains a session that was not CNSA 2.0, or not quantum-safe.
+  - Checked by handshake in us-east-1 on 2026-12-03, with no credentials
+    and no key operation: `kms-fips` negotiated SecP384r1MLKEM1024 with
+    AES-256-GCM, and `kms` negotiated X25519MLKEM768, since it does not
+    offer SecP384r1MLKEM1024. The check is a test that runs with
+    `IRONKEYS_TEST_KMS_TLS=1`.
 - A key reference in every sealed value, and a mandatory generation for
   Android sealer keys (owner decisions of 2026-12-03; `docs/DESIGN.md`,
   "Replacing a sealer key under the same alias"):

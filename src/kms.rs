@@ -36,6 +36,9 @@ pub use ironkeys_kms::Client;
 /// A failure opening a KMS key, with the client's stable code (such as
 /// `authentication_failed` or `policy_mismatch`) and a redacted description.
 pub use ironkeys_kms::Error as KmsError;
+/// What one request's TLS session negotiated, from [`KmsSigner::last_transport`]
+/// or [`KmsKeyAgreement::last_transport`].
+pub use ironkeys_kms::Transport;
 
 /// A KMS failure as the shared interface expresses it: `Unsupported` when
 /// the key does not offer the operation, `ProviderUnavailable` when KMS or
@@ -116,6 +119,13 @@ impl KmsSigner {
             arn: arn.into(),
             spki,
         })
+    }
+
+    /// What the TLS session of this key's most recent KMS request negotiated;
+    /// see [`Transport::diagnostic`] to report one that was not CNSA 2.0 or
+    /// not quantum-safe.
+    pub fn last_transport(&self) -> Option<Transport> {
+        self.client.last_transport()
     }
 }
 
@@ -202,6 +212,13 @@ impl KmsKeyAgreement {
             arn: arn.into(),
             spki,
         })
+    }
+
+    /// What the TLS session of this key's most recent KMS request negotiated;
+    /// see [`Transport::diagnostic`] to report one that was not CNSA 2.0 or
+    /// not quantum-safe.
+    pub fn last_transport(&self) -> Option<Transport> {
+        self.client.last_transport()
     }
 }
 
