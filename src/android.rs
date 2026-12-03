@@ -17,26 +17,33 @@
 //! `setUserAuthenticationParameters`, which the access policies need. Below
 //! it [`Keystore::new`] refuses with [`OpenError::Unsupported`].
 //!
-//! # What a Tauri 2 app passes in
+//! # What an app passes in
 //!
-//! The `*mut JavaVM` and an `android.content.Context` reference. Tauri 2's
-//! Android runtime (tao) initializes the `ndk-context` crate with both: the VM
-//! pointer and a global reference to the application context
-//! (`src/platform_impl/android/ndk_glue.rs`, tao commit `06fac6c`). A Tauri
-//! app, which already has `ndk-context` in its graph through tao, calls:
+//! The process's `*mut JavaVM` and a reference to an `android.content.Context`.
+//! A Rust Android app already has both from its runtime, whatever framework
+//! it uses:
+//!
+//! - from the `ndk-context` crate, which the app's runtime initializes:
+//!   `ndk_context::android_context().vm()` and `.context()`;
+//! - from `android-activity`'s `AndroidApp`: `app.vm_as_ptr()` and
+//!   `app.activity_as_ptr()`.
 //!
 //! ```ignore
 //! use ironkeys::android::{AppContext, Keystore, Vm};
 //! let ctx = ndk_context::android_context();
-//! // SAFETY: tao set both to the process's JavaVM and a global reference
-//! // to the Application, which live as long as the process.
+//! // SAFETY: the runtime set both to the process's JavaVM and a global
+//! // reference to a Context, which outlive this call.
 //! let vm = unsafe { Vm::from_raw(ctx.vm()) }?;
 //! let app = unsafe { AppContext::application_context(&vm, ctx.context()) }?;
 //! let keystore = Keystore::new(vm, Some(app))?;
 //! ```
 //!
+//! With an `AndroidApp`, pass `app.vm_as_ptr()` and `app.activity_as_ptr()`
+//! the same way. `AppContext::application_context` keeps a global reference
+//! to the application context, not to the activity it was given.
+//!
 //! Inside a JNI method, `unsafe { Vm::from_env(env) }` gives the VM instead.
-//! IronKeys does not depend on `ndk-context`. The context is optional
+//! IronKeys depends on neither crate. The context is optional
 //! (`None`): it is used only to ask the package manager whether the device
 //! declares StrongBox. The provider attaches the calling thread to the VM for
 //! each operation if it is not attached, and detaches it again afterwards.
@@ -46,8 +53,8 @@
 //! What a key's custody is comes from the Keystore's own `KeyInfo`, read
 //! after generation and on every open: `SECURITY_LEVEL_TRUSTED_ENVIRONMENT`,
 //! `SECURITY_LEVEL_STRONGBOX` or `SECURITY_LEVEL_UNKNOWN_SECURE` is
-//! [`ProviderKind::AndroidKeystore`] (hardware); `SECURITY_LEVEL_SOFTWARE`
-//! and `SECURITY_LEVEL_UNKNOWN` are [`ProviderKind::AndroidKeystoreSoftware`]
+//! [`crate::ProviderKind::AndroidKeystore`] (hardware); `SECURITY_LEVEL_SOFTWARE`
+//! and `SECURITY_LEVEL_UNKNOWN` are [`crate::ProviderKind::AndroidKeystoreSoftware`]
 //! (software, still non-exportable). A key whose level the host's policy
 //! refuses is deleted again by [`create`]. `KeyInfo` is the platform's
 //! statement, not remote attestation: a verifier that must not trust this
@@ -56,10 +63,16 @@
 //!
 //! # Threading
 //!
-//! Operations block. With user authentication, an operation outside the
-//! policy's validity window fails with `ProviderRefused`; the app shows
-//! `BiometricPrompt` (for example through Tauri's biometric plugin) and
-//! retries within the window. Never call from the UI thread.
+//! Operations block. Never call from the UI thread.
+//!
+//! # User authentication
+//!
+//! IronKeys never shows a prompt. Before using a key made under
+//! [`AccessPolicy::user_presence`], the app shows Android's
+//! `BiometricPrompt` itself, allowing `BIOMETRIC_STRONG | DEVICE_CREDENTIAL`,
+//! and uses the key within the policy's validity window (30 seconds for the
+//! preset). An operation outside the window fails with `ProviderRefused`,
+//! and the app prompts and retries.
 //!
 //! # Status
 //!
@@ -70,10 +83,12 @@
 //! physical device, and StrongBox never exercised.
 
 use crate::access::AccessPolicy;
+use crate::declared::android_provider;
+pub use crate::declared::{KeystoreValidation, SecurityLevel};
 use crate::p256;
 use crate::{
-    AgreementAlgorithm, Custody, CustodyPolicy, Error, ErrorKind, KeyAgreement, Provider,
-    ProviderKind, Result, SignatureAlgorithm, Signer, Validation,
+    AgreementAlgorithm, Custody, CustodyPolicy, Error, ErrorKind, KeyAgreement, Provider, Result,
+    SignatureAlgorithm, Signer,
 };
 use ic_core::traits::RandomSource;
 use ironkeys_android::{API_30, API_31, API_33, KeyKind, KeySpec, UserAuth};
@@ -186,55 +201,6 @@ pub enum StrongBox {
     Never,
 }
 
-/// The security level the Keystore reports for a key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SecurityLevel {
-    /// `SECURITY_LEVEL_SOFTWARE`.
-    Software,
-    /// `SECURITY_LEVEL_TRUSTED_ENVIRONMENT`: a TEE.
-    TrustedEnvironment,
-    /// `SECURITY_LEVEL_STRONGBOX`: a separate secure element.
-    StrongBox,
-    /// `SECURITY_LEVEL_UNKNOWN_SECURE`: secure hardware of an unknown kind.
-    UnknownSecure,
-    /// `SECURITY_LEVEL_UNKNOWN`.
-    Unknown,
-}
-
-impl SecurityLevel {
-    fn from_raw(level: i32) -> Self {
-        match level {
-            0 => Self::Software,
-            1 => Self::TrustedEnvironment,
-            2 => Self::StrongBox,
-            -1 => Self::UnknownSecure,
-            _ => Self::Unknown,
-        }
-    }
-
-    /// Stable identifier used in every serialized form.
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::Software => "software",
-            Self::TrustedEnvironment => "trusted-environment",
-            Self::StrongBox => "strongbox",
-            Self::UnknownSecure => "unknown-secure",
-            Self::Unknown => "unknown",
-        }
-    }
-
-    /// The provider kind of a key at this level.
-    pub const fn kind(self) -> ProviderKind {
-        match self {
-            Self::TrustedEnvironment | Self::StrongBox | Self::UnknownSecure => {
-                ProviderKind::AndroidKeystore
-            }
-            Self::Software | Self::Unknown => ProviderKind::AndroidKeystoreSoftware,
-        }
-    }
-}
-
 /// What the Keystore reports about a key, from its `KeyInfo`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyReport {
@@ -330,21 +296,19 @@ fn is_unsupported(e: &JniError) -> bool {
     )
 }
 
-/// The best description this provider can produce, for the check made before
-/// anything is touched.
-fn best_case(validation: Validation) -> Provider {
-    Provider::new(ProviderKind::AndroidKeystore).with_validation(validation)
-}
-
 /// Generate a non-exportable key under `alias` for `role`, and return its
 /// public key (DER `SubjectPublicKeyInfo`) and what the Keystore reports
 /// about it.
 ///
 /// `access` is the caller's choice; see [`AccessPolicy::user_presence`] for
 /// the named preset and its trade-off. Creating a key that requires user
-/// authentication needs a secure lock screen on the device. `policy` is
-/// checked before the Keystore is touched and again against the security
-/// level the new key reports; a key the policy refuses is deleted and
+/// authentication needs a secure lock screen on the device. `validation` is
+/// what the operator declares about each Keystore module; the new key carries
+/// only the declaration for the level its `KeyInfo` reports (see
+/// [`KeystoreValidation`]), so a StrongBox declaration does not follow a key
+/// that fell back to the TEE. `policy` is checked before the Keystore is
+/// touched, against the levels the request can reach, and again against the
+/// security level the new key reports; a key the policy refuses is deleted and
 /// [`OpenError::Policy`] returned. An existing key under `alias` is
 /// replaced by the Keystore.
 pub fn create(
@@ -353,10 +317,15 @@ pub fn create(
     role: Role,
     access: &AccessPolicy,
     strongbox: StrongBox,
-    validation: Validation,
+    validation: KeystoreValidation,
     policy: CustodyPolicy,
 ) -> std::result::Result<(Vec<u8>, KeyReport), OpenError> {
-    if !policy.permits(&best_case(validation)) {
+    let curve25519 = matches!(role, Role::SignEd25519 | Role::AgreeX25519);
+    let reachable = validation.best_case(
+        !curve25519 && strongbox != StrongBox::Never,
+        strongbox != StrongBox::Require,
+    );
+    if !policy.permits(&reachable) {
         return Err(OpenError::Policy);
     }
     if !keystore.supports(role) {
@@ -369,7 +338,6 @@ pub fn create(
             "an authenticated Android key needs a validity window of at least one second",
         )
     })?;
-    let curve25519 = matches!(role, Role::SignEd25519 | Role::AgreeX25519);
     if curve25519 && strongbox == StrongBox::Require {
         return Err(OpenError::Unsupported(
             "StrongBox does not hold Curve25519 keys",
@@ -434,7 +402,7 @@ fn read_report(
     env: &ironkeys_android::Env<'_>,
     alias: &str,
     role: Role,
-    validation: Validation,
+    validation: KeystoreValidation,
 ) -> std::result::Result<KeyReport, OpenError> {
     let info = env.key_info(alias)?;
     if info.purposes != role.purposes() {
@@ -443,7 +411,7 @@ fn read_report(
     let security_level = SecurityLevel::from_raw(info.security_level);
     Ok(KeyReport {
         security_level,
-        provider: Provider::new(security_level.kind()).with_validation(validation),
+        provider: android_provider(security_level, &validation),
         strongbox_fallback: false,
         user_auth_required: info.user_auth_required,
         user_auth_types: info.user_auth_type,
@@ -465,7 +433,7 @@ pub fn report(
     if !env.contains(alias)? {
         return Err(OpenError::NotFound);
     }
-    read_report(&env, alias, role, Validation::None)
+    read_report(&env, alias, role, KeystoreValidation::NONE)
 }
 
 /// Delete the key under `alias`. Deleting an absent key succeeds.
@@ -479,10 +447,11 @@ fn open(
     keystore: &Keystore,
     alias: &str,
     role: Role,
-    validation: Validation,
+    validation: KeystoreValidation,
     policy: CustodyPolicy,
 ) -> std::result::Result<(Vec<u8>, KeyReport), OpenError> {
-    if !policy.permits(&best_case(validation)) {
+    let curve25519 = matches!(role, Role::SignEd25519 | Role::AgreeX25519);
+    if !policy.permits(&validation.best_case(!curve25519, true)) {
         return Err(OpenError::Policy);
     }
     if !keystore.supports(role) {
@@ -553,15 +522,16 @@ pub struct AndroidSigner {
 
 impl AndroidSigner {
     /// Open the signing key under `alias` for `role` ([`Role::SignP256`] or
-    /// [`Role::SignEd25519`]). `validation` is what the operator declares;
-    /// `policy` is checked before the Keystore is touched and against the
+    /// [`Role::SignEd25519`]). `validation` is what the operator declares
+    /// about each Keystore module; the key carries only the declaration for
+    /// the level its `KeyInfo` reports. `policy` is checked before the Keystore is touched and against the
     /// key's reported security level. Opening performs no private-key
     /// operation.
     pub fn open(
         keystore: &Keystore,
         alias: &str,
         role: Role,
-        validation: Validation,
+        validation: KeystoreValidation,
         policy: CustodyPolicy,
     ) -> std::result::Result<Self, OpenError> {
         let algorithm = match role {
@@ -655,7 +625,7 @@ impl AndroidKeyAgreement {
         keystore: &Keystore,
         alias: &str,
         role: Role,
-        validation: Validation,
+        validation: KeystoreValidation,
         policy: CustodyPolicy,
     ) -> std::result::Result<Self, OpenError> {
         let algorithm = match role {

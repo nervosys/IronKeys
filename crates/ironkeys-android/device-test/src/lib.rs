@@ -16,8 +16,8 @@ use core::ffi::c_void;
 use ic_core::traits::KeyAgreement as _;
 use ironkeys::access::{AccessPolicy, UserAuth};
 use ironkeys::android::{
-    self, AndroidKeyAgreement, AndroidSigner, AppContext, Keystore, OpenError, Role, SecurityLevel,
-    StrongBox, Vm,
+    self, AndroidKeyAgreement, AndroidSigner, AppContext, Keystore, KeystoreValidation, OpenError,
+    Role, SecurityLevel, StrongBox, Vm,
 };
 use ironkeys::wrapped::{WrappedAgreement, WrappedSigner};
 use ironkeys::{
@@ -89,7 +89,7 @@ fn p256_agreement(ks: &Keystore) -> R {
         Role::AgreeP256,
         &NONE,
         StrongBox::Prefer,
-        Validation::None,
+        KeystoreValidation::NONE,
         CustodyPolicy::Any,
     )
     .map_err(e("create"))?;
@@ -98,7 +98,7 @@ fn p256_agreement(ks: &Keystore) -> R {
         ks,
         alias,
         Role::AgreeP256,
-        Validation::None,
+        KeystoreValidation::NONE,
         CustodyPolicy::Any,
     )
     .map_err(e("open"))?;
@@ -142,11 +142,33 @@ fn p256_agreement(ks: &Keystore) -> R {
 fn custody_honesty(ks: &Keystore) -> R {
     let alias = "ironkeys-dt-agree";
     let report = android::report(ks, alias, Role::AgreeP256).map_err(e("report"))?;
+    // A declaration made for both hardware modules is carried only if the
+    // key's reported level is one of them.
+    let both = Validation::fips140(3, 2, 4242).map_err(e("validation"))?;
+    let both = KeystoreValidation {
+        strongbox: both,
+        trusted_environment: both,
+    };
+    let declared = AndroidKeyAgreement::open(
+        ks,
+        alias,
+        Role::AgreeP256,
+        both,
+        CustodyPolicy::DeclaredValidated,
+    );
+    let hardware_level = matches!(
+        report.security_level,
+        SecurityLevel::StrongBox | SecurityLevel::TrustedEnvironment
+    );
+    ensure(
+        declared.is_ok() == hardware_level,
+        "a declaration followed a key to a level it was not made for",
+    )?;
     let hw = AndroidKeyAgreement::open(
         ks,
         alias,
         Role::AgreeP256,
-        Validation::None,
+        KeystoreValidation::NONE,
         CustodyPolicy::Hardware,
     );
     if report.provider.kind == ProviderKind::AndroidKeystoreSoftware {
@@ -161,7 +183,7 @@ fn custody_honesty(ks: &Keystore) -> R {
             Role::AgreeP256,
             &NONE,
             StrongBox::Never,
-            Validation::None,
+            KeystoreValidation::NONE,
             CustodyPolicy::Hardware,
         );
         ensure(
@@ -190,7 +212,7 @@ fn wrong_role(ks: &Keystore) -> R {
         ks,
         "ironkeys-dt-agree",
         Role::SignP256,
-        Validation::None,
+        KeystoreValidation::NONE,
         CustodyPolicy::Any,
     );
     ensure(
@@ -201,7 +223,7 @@ fn wrong_role(ks: &Keystore) -> R {
         ks,
         "ironkeys-dt-absent",
         Role::AgreeP256,
-        Validation::None,
+        KeystoreValidation::NONE,
         CustodyPolicy::Any,
     );
     ensure(
@@ -219,7 +241,7 @@ fn p256_signing(ks: &Keystore) -> R {
         Role::SignP256,
         &NONE,
         StrongBox::Prefer,
-        Validation::None,
+        KeystoreValidation::NONE,
         CustodyPolicy::Any,
     )
     .map_err(e("create"))?;
@@ -227,7 +249,7 @@ fn p256_signing(ks: &Keystore) -> R {
         ks,
         alias,
         Role::SignP256,
-        Validation::None,
+        KeystoreValidation::NONE,
         CustodyPolicy::Any,
     )
     .map_err(e("open"))?;
@@ -274,7 +296,7 @@ fn wrapped_identities(ks: &Keystore) -> R {
             ks,
             "ironkeys-dt-agree",
             Role::AgreeP256,
-            Validation::None,
+            KeystoreValidation::NONE,
             CustodyPolicy::Any,
         )
         .map_err(e("open wrapping key"))?,
@@ -370,7 +392,7 @@ fn native_curve25519(ks: &Keystore) -> R {
         Role::SignEd25519,
         &NONE,
         StrongBox::Prefer,
-        Validation::None,
+        KeystoreValidation::NONE,
         CustodyPolicy::Any,
     )
     .map_err(e("create Ed25519"))?;
@@ -378,7 +400,7 @@ fn native_curve25519(ks: &Keystore) -> R {
         ks,
         "ironkeys-dt-ed25519",
         Role::SignEd25519,
-        Validation::None,
+        KeystoreValidation::NONE,
         CustodyPolicy::Any,
     )
     .map_err(e("open Ed25519"))?;
@@ -397,7 +419,7 @@ fn native_curve25519(ks: &Keystore) -> R {
         Role::AgreeX25519,
         &NONE,
         StrongBox::Prefer,
-        Validation::None,
+        KeystoreValidation::NONE,
         CustodyPolicy::Any,
     )
     .map_err(e("create X25519"))?;
@@ -405,7 +427,7 @@ fn native_curve25519(ks: &Keystore) -> R {
         ks,
         "ironkeys-dt-x25519",
         Role::AgreeX25519,
-        Validation::None,
+        KeystoreValidation::NONE,
         CustodyPolicy::Any,
     )
     .map_err(e("open X25519"))?;
@@ -436,7 +458,7 @@ fn require_strongbox(ks: &Keystore) -> R {
         Role::AgreeP256,
         &NONE,
         StrongBox::Require,
-        Validation::None,
+        KeystoreValidation::NONE,
         CustodyPolicy::Any,
     ) {
         Err(OpenError::StrongBoxUnavailable) => {
@@ -478,7 +500,7 @@ fn auth_create(ks: &Keystore) -> R {
             role,
             &preset,
             StrongBox::Prefer,
-            Validation::None,
+            KeystoreValidation::NONE,
             CustodyPolicy::Any,
         )
         .map_err(e("create under user_presence"))?;
@@ -519,7 +541,7 @@ fn auth_create(ks: &Keystore) -> R {
         Role::AgreeP256,
         &strict,
         StrongBox::Never,
-        Validation::None,
+        KeystoreValidation::NONE,
         CustodyPolicy::Any,
     ) {
         Ok((_, r)) => {
@@ -547,7 +569,7 @@ fn auth_use(ks: &Keystore) -> R {
         ks,
         AUTH_AGREE,
         Role::AgreeP256,
-        Validation::None,
+        KeystoreValidation::NONE,
         CustodyPolicy::Any,
     )
     .map_err(e("open"))?;
@@ -567,7 +589,7 @@ fn auth_refused(ks: &Keystore) -> R {
         ks,
         AUTH_AGREE,
         Role::AgreeP256,
-        Validation::None,
+        KeystoreValidation::NONE,
         CustodyPolicy::Any,
     )
     .map_err(e("open"))?;

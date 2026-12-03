@@ -26,8 +26,9 @@
 //! private-key operation, and the call blocks until the user answers.
 //! Apple's header for `SecAccessControlCreateWithFlags` recommends moving such
 //! operations off the main thread. Never call `sign` or `agree` on the UI
-//! thread; in a Tauri 2 app, call them from an async command or a spawned
-//! thread.
+//! thread; call them from a background thread or task. IronKeys shows no UI
+//! of its own: the system shows the prompt the key's access control asks
+//! for.
 //!
 //! # Entitlements
 //!
@@ -43,6 +44,7 @@
 //! with `IRONKEYS_TEST_APPLE=1`.
 
 use crate::access::AccessPolicy;
+use crate::declared::apple_provider;
 use crate::p256;
 use crate::{
     AgreementAlgorithm, Custody, CustodyPolicy, Error, ErrorKind, KeyAgreement, Provider,
@@ -174,7 +176,7 @@ fn tag(label: &str, role: Role) -> Vec<u8> {
 /// The best description this provider can produce, for the check made before
 /// anything is touched.
 fn best_case(validation: Validation) -> Provider {
-    Provider::new(ProviderKind::AppleSecureEnclave).with_validation(validation)
+    apple_provider(true, validation)
 }
 
 /// Create a permanent P-256 key labelled `label` for `role`, and return its
@@ -250,12 +252,9 @@ fn open(
     }
     let key =
         ironkeys_apple::find_p256(&tag(label, role), access_group)?.ok_or(OpenError::NotFound)?;
-    let kind = if key.in_secure_enclave() {
-        ProviderKind::AppleSecureEnclave
-    } else {
-        ProviderKind::AppleKeychain
-    };
-    let provider = Provider::new(kind).with_validation(validation);
+    // The declaration is about the Secure Enclave: a key the Keychain holds
+    // in software never carries it, whatever the caller passed.
+    let provider = apple_provider(key.in_secure_enclave(), validation);
     if !policy.permits(&provider) {
         return Err(OpenError::Policy);
     }
@@ -272,7 +271,8 @@ pub struct AppleSigner {
 
 impl AppleSigner {
     /// Open the signing key labelled `label`. `validation` is what the
-    /// operator declares about the module; `policy` is checked against the
+    /// operator declares about the Secure Enclave; a key that turns out to be
+    /// held by the Keychain in software never carries it; `policy` is checked against the
     /// best case before the Keychain is touched, and against the key's actual
     /// backing after. Opening performs no private-key operation, so it shows
     /// no prompt.

@@ -35,6 +35,8 @@ pub mod android;
 pub mod apple;
 #[cfg(all(feature = "cng", windows))]
 pub mod cng;
+#[cfg(any(feature = "apple", feature = "android"))]
+pub mod declared;
 pub mod inventory;
 #[cfg(feature = "kms")]
 pub mod kms;
