@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+- Adds mobile key custody, for IronChat:
+  - `ironkeys::apple` (feature `apple`) and `crates/ironkeys-apple` 0.2.0:
+    P-256 signing and agreement keys in the Secure Enclave or the Keychain,
+    through hand-declared Security.framework and CoreFoundation.
+    **Apple: compile-only, never run.** Type-checked for
+    `aarch64-apple-ios` and `aarch64-apple-darwin`; never linked or run on a
+    Mac, iPhone or simulator. `tests/apple.rs` runs on a Mac with
+    `IRONKEYS_TEST_APPLE=1`.
+  - `ironkeys::android` (feature `android`) and `crates/ironkeys-android`
+    0.2.0: non-exportable P-256 keys (API 30+), and native Ed25519 and
+    X25519 keys (API 33+), in the Android Keystore through hand-declared
+    JNI, with custody read from each key's `KeyInfo`.
+    **Android: compile-only, never run.** Built for `x86_64-linux-android`
+    and `aarch64-linux-android`; the emulator test
+    (`scripts/test-android-emulator.sh`) is built and has not been run. No
+    physical device; TEE and StrongBox keys have not been run.
+  - `ironkeys::wrapped` (feature `wrapped`): Ed25519 and X25519 identity
+    keys whose seed is sealed to a platform P-256 agreement key, as a
+    197-byte blob. Software custody: the `Hardware`, `NonExportable` and
+    `DeclaredValidated` policies refuse them.
+  - `ironkeys::access`: the caller's access policy for a new mobile key, and
+    the named preset `AccessPolicy::user_presence()` (strong biometry or
+    passcode, not invalidated by biometric enrollment changes), documented
+    as a deliberate weakening; there is no default policy.
+  - `ProviderKind::AppleSecureEnclave` (`apple-secure-enclave`, hardware),
+    `AppleKeychain` (`apple-keychain`, software, exportable),
+    `AndroidKeystore` (`android-keystore`, hardware) and
+    `AndroidKeystoreSoftware` (`android-keystore-software`, software,
+    non-exportable).
+  - Unsafe code now also lives in `ironkeys-apple` and `ironkeys-android`;
+    the `ironkeys` crate still forbids it. No third-party crate is added.
+- `docs/DESIGN.md`: the mobile backends, P-256 (and the mobile Ed25519 and
+  X25519 keys) as `Vulnerable` in the post-quantum inventory, and open
+  questions on hardware symmetric sealing, authentication reuse and
+  attestation.
 - Moves to IronCrypto 0.4.0 (`>=0.4.0, <0.5`). The `kms` feature still pulls
   IronSocketLayer 0.7.2, which is on IronCrypto 0.3, so that build carries
   both until IronSocketLayer moves.

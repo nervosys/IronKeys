@@ -1,7 +1,7 @@
 {
   "schema": "ironsecurity-controls/1",
   "project": "IronKeys",
-  "description": "Key custody for the IronSecurity stack: one interface over private keys held in software, a PKCS#11 token or HSM, a TPM 2.0, Windows CNG or AWS KMS, with a policy for which of those a host accepts. A library; it is not an information system.",
+  "description": "Key custody for the IronSecurity stack: one interface over private keys held in software, a PKCS#11 token or HSM, a TPM 2.0, Windows CNG, AWS KMS, an Apple Secure Enclave or Keychain, or the Android Keystore, with a policy for which of those a host accepts. A library; it is not an information system.",
   "version": "0.2.0",
   "fipsValidated": false,
   "controls": [
@@ -13,7 +13,7 @@
       "compliance": {
         "state": "partial",
         "evidence": ["src/lib.rs", "docs/DESIGN.md", "scripts/test-softhsm.sh", "scripts/test-swtpm.sh"],
-        "gap": "IronKeys creates keys only in a TPM or Windows CNG and deletes them only in CNG; generating keys elsewhere, rotation, backup and revocation are the caller's. A provider's validation is the operator's declaration, which IronKeys records but cannot check."
+        "gap": "IronKeys creates keys only in a TPM, Windows CNG, an Apple Secure Enclave or Keychain, or the Android Keystore, and deletes them only in CNG and on the Apple and Android platforms; generating keys elsewhere, rotation, backup and revocation are the caller's. A provider's validation is the operator's declaration, which IronKeys records but cannot check."
       }
     },
     {
@@ -34,7 +34,7 @@
       "compliance": {
         "state": "partial",
         "evidence": ["src/lib.rs", "docs/DESIGN.md", "scripts/test-softhsm.sh", "scripts/test-swtpm.sh"],
-        "gap": "Key generation outside a TPM or Windows CNG, rotation, backup and revocation are the caller's, and a provider's validation is a declaration IronKeys cannot check."
+        "gap": "Key generation outside a TPM, Windows CNG, an Apple Secure Enclave or Keychain, or the Android Keystore, rotation, backup and revocation are the caller's, and a provider's validation is a declaration IronKeys cannot check."
       }
     },
     {

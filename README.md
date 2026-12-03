@@ -1,7 +1,8 @@
 # IronKeys
 
 Key custody for the IronSecurity stack: one interface over private keys held in
-software, a PKCS#11 HSM, a TPM 2.0, Windows CNG or AWS KMS.
+software, a PKCS#11 HSM, a TPM 2.0, Windows CNG, AWS KMS, an Apple Secure
+Enclave or Keychain, or the Android Keystore.
 
 **Status: early.** The interface, provider descriptions, custody policy and
 software provider exist and are tested. The PKCS#11 provider signs and agrees
@@ -9,7 +10,9 @@ with keys in a token (tested against SoftHSM), and the TPM 2.0 provider with
 keys wrapped by a TPM (tested against swtpm). The AWS KMS provider signs and
 agrees with keys in KMS (tested against a mock KMS on loopback, and once
 against AWS KMS in us-east-1). The Windows CNG provider signs and agrees with keys persisted in the
-machine's TPM (tested against one Windows TPM). IronPrivacyGuard depends on
+machine's TPM (tested against one Windows TPM). The Android provider over
+the Android Keystore and the Apple provider over the Secure Enclave and
+Keychain have been compiled for their targets and never run. IronPrivacyGuard depends on
 `ironkeys-pkcs11`, `ironkeys-cng`, `ironkeys-tpm2` and `ironkeys-kms`; it does
 not use the `ironkeys` interface or providers yet.
 
@@ -27,10 +30,14 @@ not use the `ironkeys` interface or providers yet.
 | `tpm2` (feature `tpm2`) | `Tpm2Signer`, `Tpm2KeyAgreement` and `create`: P-384 keys wrapped by a TPM's storage root, kept by the caller as blobs |
 | `kms` (feature `kms`) | `KmsSigner` and `KmsKeyAgreement`: P-384 keys that stay in AWS KMS, named by exact key ARN |
 | `cng` (feature `cng`, Windows) | `CngSigner`, `CngKeyAgreement`, `create` and `delete`: P-384 keys persisted in the TPM by the Microsoft Platform Crypto Provider |
+| `apple` (feature `apple`, iOS 13+ and macOS 10.15+) | `AppleSigner`, `AppleKeyAgreement`, `create` and `delete`: P-256 keys in the Secure Enclave (hardware) or the Keychain (software); `store_blob` and `load_blob` keep a wrapped identity in the Keychain |
+| `android` (feature `android`, API 30+) | `Keystore`, `AndroidSigner`, `AndroidKeyAgreement`, `create`, `report` and `delete`: non-exportable P-256 keys, and on API 33+ native Ed25519 and X25519 keys, in the Android Keystore, with custody read from each key's `KeyInfo` |
+| `wrapped` (feature `wrapped`, implied by `apple` and `android`) | `WrappedSigner` (Ed25519) and `WrappedAgreement` (X25519): a seed kept sealed to a platform P-256 agreement key and unwrapped into memory for one operation at a time. Software custody |
+| `access` (with `apple` or `android`) | `AccessPolicy`: the user authentication a new mobile key requires, chosen by the caller, with the named preset `AccessPolicy::user_presence()` |
 
 The `ironkeys` crate is `no_std` without its default `std` feature, forbids
 unsafe code, and depends only on IronCrypto (`ic-core`, `ic-ontology` for the key inventory, and `ic-sig` for the
-software provider). The `kms` feature adds IronSocketLayer for TLS; no AWS
+software provider; `ic-drbg`, `ic-kdf`, `ic-mac`, `ic-cipher`, `ic-ec` and `ic-hash` for the wrapped identities). The `kms` feature adds IronSocketLayer for TLS; no AWS
 SDK or third-party crate is used.
 
 | Crate | Purpose |
@@ -40,10 +47,13 @@ SDK or third-party crate is used.
 | `crates/ironkeys-cng` | Windows CNG and TPM Base Services (Windows only) |
 | `crates/ironkeys-tpm2` | TPM 2.0 in safe Rust: marshalling, structures, software MakeCredential and, with `device`, HMAC sessions and commands over Windows TBS, a Linux device or swtpm |
 | `crates/ironkeys-kms` | AWS KMS client in safe Rust: the credential chain, SigV4, and the key operations over IronSocketLayer's TLS 1.3 with a bundled root store |
+| `crates/ironkeys-apple` | Security.framework and CoreFoundation, hand-declared (Apple systems only) |
+| `crates/ironkeys-android` | JNI to the Android Keystore, hand-declared through the Java VM's function table (Android only) |
 
-Unsafe code is confined to the two FFI crates. They came from
-IronPrivacyGuard's `ipg-pkcs11` and `ipg-cng` at commit `1e12250`, unchanged
-apart from names.
+Unsafe code is confined to the four FFI crates. `ironkeys-pkcs11` and
+`ironkeys-cng` came from IronPrivacyGuard's `ipg-pkcs11` and `ipg-cng` at
+commit `1e12250`, unchanged apart from names; `ironkeys-apple` and
+`ironkeys-android` are new.
 Their device tests are ignored or skipped unless a token or TPM is configured.
 
 `ironkeys-tpm2` came from IronPrivacyGuard's `src/tpm2` at commit `1ffc55e`
@@ -79,7 +89,35 @@ maintained here now.
   machine have not been run against AWS.
 - The KMS provider does not cache credentials or reuse connections: every
   operation resolves credentials and opens a connection.
-- Every provider but the software one supports P-384 only. The PKCS#11 and
+- **Apple: compile-only, never run.** The Apple provider has been
+  type-checked for `aarch64-apple-ios` and `aarch64-apple-darwin`. It has
+  never been linked against Security.framework, run on a Mac, an iPhone or a
+  simulator, or used with a Secure Enclave. `tests/apple.rs` runs on a Mac
+  with `IRONKEYS_TEST_APPLE=1` and needs a signed binary with a keychain
+  access group.
+- **Android: compile-only, never run; no emulator run, no physical
+  device.** The Android provider has been built for `x86_64-linux-android`
+  and `aarch64-linux-android`. Its device test
+  (`crates/ironkeys-android/device-test`, run by
+  `scripts/test-android-emulator.sh` on an emulator) is built and has not
+  been run. TEE and StrongBox keys, the StrongBox fallback, the
+  user-presence `KeyInfo` flags and biometric enrollment changes are
+  untested. API levels below 30 are refused.
+- The Android provider has no symmetric "seal with a hardware AES key"
+  operation; a database key is wrapped by the consumer with IronCrypto over a
+  `KeyAgreement`. See `docs/DESIGN.md`.
+- Apple keys under user presence or biometry ask on every private-key
+  operation; reusing one authentication for several operations needs an
+  `LAContext`, which this provider does not pass.
+- Wrapped identities (`wrapped`) are software keys. Their seed is in this
+  process's memory for each operation, and on Android the Keystore's shared
+  secret passes through a Java `byte[]` that is overwritten after use but
+  may have been copied by the garbage collector.
+- Android key attestation certificate chains are not returned; custody comes
+  from the platform's own `KeyInfo`, which a remote verifier cannot check.
+- Every provider but the software, Apple and Android ones supports P-384
+  only; the Apple and Android ones support P-256, and Android Ed25519 and
+  X25519. The PKCS#11 and
   TPM providers have been run against SoftHSM and swtpm, not against a hardware HSM or a hardware TPM, and
   the TPM provider's Windows storage root has not been run at all.
 - The TPM and CNG providers take the key's auth value as given; deriving it
@@ -109,6 +147,8 @@ cargo test --locked --workspace --no-default-features
 python scripts/check-first-party-only.py --all-features
 bash scripts/test-softhsm.sh        # PKCS#11 provider against SoftHSM (Linux)
 bash scripts/test-swtpm.sh          # TPM 2.0 provider against swtpm (Linux)
+bash scripts/test-android-emulator.sh   # Android provider on a running emulator
+cargo check --target aarch64-apple-ios --features apple --tests   # Apple provider, type-check
 ```
 
 ## Licence

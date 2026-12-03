@@ -11,7 +11,8 @@ In scope:
 
 - The interface callers are written against: `Signer` (from IronCrypto) and
   `KeyAgreement`.
-- The backends: PKCS#11, TPM 2.0, Windows CNG and AWS KMS.
+- The backends: PKCS#11, TPM 2.0, Windows CNG, AWS KMS, the Apple Secure
+  Enclave and Keychain, and the Android Keystore.
 - Provider descriptions: custody class, exportability and the operator's
   declared validation, for policy and for IronEvidence.
 - Custody policy: which providers a host accepts.
@@ -93,6 +94,51 @@ signing.
      with `IRONKEYS_TEST_CNG=1`; CI cannot run it. Not carried over from IPG:
      the PIN-to-authorization derivation, the vendor check against a key
      file, and attestation.
+   - **Apple (compile-only, never run).** `apple::AppleSigner`,
+     `AppleKeyAgreement`, `apple::create` and `apple::delete`, over
+     `ironkeys-apple`'s hand-declared Security.framework. P-256 keys,
+     generated in the Secure Enclave (`apple-secure-enclave`, hardware) or the
+     Keychain (`apple-keychain`, software and exportable); an opened key's
+     custody is read from its token attribute. ECDSA P-256 with SHA-256
+     (`kSecKeyAlgorithmECDSASignatureMessageX962SHA256`, DER) and ECDH
+     (`kSecKeyAlgorithmECDHKeyExchangeStandard`). The access policy is the
+     caller's (`access::AccessPolicy`); the protection class is always
+     `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`. A key's role is part of
+     its tag, `ironkeys.p256.<role>.<label>`. Type-checked for
+     `aarch64-apple-ios` and `aarch64-apple-darwin`; never linked or run.
+     `tests/apple.rs` runs on a Mac with `IRONKEYS_TEST_APPLE=1`.
+   - **Android (compile-only, never run).** `android::Keystore`,
+     `AndroidSigner`, `AndroidKeyAgreement`, `android::create`, `report` and
+     `delete`, over `ironkeys-android`'s hand-declared JNI. P-256 signing (API
+     30+) and agreement (API 31+), and native Ed25519 and X25519 (API 33+).
+     Custody comes from each key's `KeyInfo.getSecurityLevel()`: TEE,
+     StrongBox or unknown-secure is `android-keystore` (hardware); software
+     or unknown is `android-keystore-software` (software, non-exportable).
+     `create` prefers StrongBox and reports a fallback; it deletes a new key
+     whose level the host's policy refuses. Built for
+     `x86_64-linux-android` and `aarch64-linux-android`; never run. The
+     emulator test, `scripts/test-android-emulator.sh`, is built and has not
+     been run: no emulator run, no physical device, no TEE or StrongBox key,
+     and no biometric enrollment change.
+   - **Wrapped identities (software custody).** `wrapped::WrappedSigner`
+     (Ed25519) and `WrappedAgreement` (X25519) keep a 32-byte seed sealed to
+     a P-256 `KeyAgreement` (an Enclave or Keystore key) and unwrap it into
+     memory for one operation. The blob format is in `src/wrapped.rs`. The
+     sealing is composed here from IronCrypto primitives (P-256 ECDH,
+     HKDF-SHA256 over both public keys, AES-256-GCM through `Sealer`), since
+     no released IronCrypto has an HPKE receiver over an external
+     key-agreement operation. IronCrypto's unreleased `ic_hpke::DhPrivate`
+     and `setup_receiver_with` (branch `hpke-p256-external`) add one, with
+     DHKEM(P-256); once released, the scheme byte allows moving to it.
+   - **Database-key wrapping is the consumer's.** IronKeys offers no ECIES
+     or envelope API. A consumer seals a database key to an Enclave or
+     Keystore P-256 key with IronCrypto's HPKE, adapting the provider's
+     `KeyAgreement` to `ic_hpke::DhPrivate`: the public key is the SEC1
+     point inside the provider's SPKI (compressed points refused), and
+     `agree` passes through, returning the raw x-coordinate
+     (`kSecKeyAlgorithmECDHKeyExchangeStandard` on Apple, Java `ECDH` on
+     Android), never a KDF output. The adapter could later live in IronKeys
+     behind a feature if the maintainer wants it.
 5. **AWS KMS client (copied).** `src/kms.rs` is here as `ironkeys-kms`, from
    IPG commit `0e6344d`, with the bundled TLS roots. It differs from IPG's in
    three ways: JSON is read by `ic-json`, the environment variables are
@@ -183,6 +229,8 @@ in the plan.
 | PKCS#11, TPM 2.0 and Windows CNG | The device providers use P-384 for signing and key agreement, so both are `Vulnerable`. Record the device, firmware, configured mechanism and responsible owner. |
 | AWS KMS provider | `KmsSigner` and `KmsKeyAgreement` bind P-384 keys. Record the exact key ARN, role and endpoint configuration. |
 | AWS KMS client | `mldsa65_public_key` and `sign_mldsa65_mu` support ML-DSA-65 signing, which is `Resistant`. This is not exposed as a `Signer`, so `inventory` does not see it; record it separately, and apart from the TLS session to KMS. With `IRONKEYS_KMS_FIPS=1` the client narrows the handshake to P-384 or P-256 with AES-GCM. |
+| Apple and Android providers | P-256 ECDSA and ECDH keys (`ecdsa-p256-sha256`, `ecdh-p256`), new to IronKeys with these providers, are `Vulnerable`, as are the Android Keystore's native Ed25519 and X25519 keys. Record the device, OS version, backing (Enclave, TEE, StrongBox or software, from the key's own report) and access policy. Neither platform offers a post-quantum key today. |
+| Wrapped identities | Ed25519 and X25519 identity keys are `Vulnerable`, and so is the P-256 agreement key their seeds are sealed to: a quantum adversary who recorded the blob and can break P-256 recovers the seed. Record the wrapping key with the identity. |
 | Software signer | Whatever mechanism the loaded key has (an ECDSA, Ed25519, Ed448 or RSA key is `Vulnerable`). Record the key location and how it can be rotated. |
 
 Before switching a key, check support in the provider, the protocol and the
@@ -250,6 +298,24 @@ members of it.
   parser, or extracting the fields without building a tree, would close this.
 - **Attestation.** TPM key attestation verification is not custody. It could
   live here, in IronPKI, or stay in IPG.
+- **Symmetric sealing in hardware.** The Android Keystore can hold an
+  AES-256-GCM key (StrongBox or TEE) and seal a database key with it, the IV
+  chosen by the Keystore. No IronKeys trait covers "seal and open with a
+  platform-bound symmetric key", so that operation is not exposed. A
+  proposal for the owner: a `Sealer`-like trait in IronKeys,
+  `fn seal(&self, aad, plaintext) -> Result<Vec<u8>>` and
+  `fn open(&self, aad, sealed, out: &mut Zeroizing<..>)`, with `custody()`
+  meaning where the symmetric key lives (the plaintext is in process memory
+  on both sides, as for any envelope). Until then the consumer wraps a
+  database key with IronCrypto over a P-256 `KeyAgreement`.
+- **One authentication, several operations.** Apple keys under user
+  presence prompt on every private-key operation. An `LAContext` with a
+  reuse duration, passed as `kSecUseAuthenticationContext`, would allow
+  one prompt for several operations; it needs the Objective-C runtime.
+- **Remote attestation.** The Android provider reports the Keystore's
+  `KeyInfo`; it does not return the key attestation certificate chain a
+  remote verifier needs. Apple offers App Attest for the app, not per-key
+  attestation of a Secure Enclave key.
 - **Validated-module data.** `Validation` holds an operator's declaration.
   Whether IronKeys should also ship a list of known CMVP certificates, and who
   maintains it, is undecided.

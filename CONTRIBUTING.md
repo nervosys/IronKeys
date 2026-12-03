@@ -18,8 +18,10 @@
 - Only the IronSecurity stack is depended on: IronCrypto everywhere, and
   IronSocketLayer for the KMS client. `scripts/check-first-party-only.py`
   fails on anything else.
-- `unsafe` code lives only in `crates/ironkeys-pkcs11` and
-  `crates/ironkeys-cng`. Every other crate forbids it.
+- `unsafe` code lives only in `crates/ironkeys-pkcs11`,
+  `crates/ironkeys-cng`, `crates/ironkeys-apple` and
+  `crates/ironkeys-android`. Every other crate forbids it, and every
+  `unsafe` block carries a `SAFETY` comment.
 - Nothing panics on input or on a device's answer. Return an error.
 - A device failure says whether a retry is safe: `ProviderUnavailable` only
   when one may succeed, `ProviderRefused` for a refusal and for anything
@@ -47,6 +49,8 @@ $ cargo test --locked -p ironkeys --no-default-features
 $ python scripts/check-first-party-only.py --all-features
 $ bash scripts/test-softhsm.sh        # if you changed the PKCS#11 provider (Linux)
 $ bash scripts/test-swtpm.sh          # if you changed the TPM provider (Linux)
+$ bash scripts/test-android-emulator.sh   # if you changed the Android provider
+$ cargo check --target aarch64-apple-ios --features apple --tests   # Apple provider
 ```
 
 Never claim FIPS 140-3 validation or an independent review, in code,
