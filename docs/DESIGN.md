@@ -151,12 +151,16 @@ The exposure comes from the hardness assumptions in IronCrypto's ontology
 (`ic_ontology::rests_on`), which includes those of everything the algorithm is
 built on:
 
-- `Vulnerable`: rests on RSA or elliptic-curve discrete logarithms and on
-  nothing that resists a quantum computer (ECDSA, ECDH, Ed25519, Ed448, X25519
-  and RSA signatures).
+- `Vulnerable`: rests on RSA or elliptic-curve discrete logarithms with no
+  lattice assumption beside them (ECDSA, ECDH, Ed25519, Ed448, X25519 and RSA
+  signatures). It is also the class for anything that is neither `Hybrid` nor
+  `Resistant`: an empty set of assumptions, and any set holding an assumption
+  IronKeys has not classified, unless that set is `Hybrid`.
 - `Hybrid`: combines one of those with a lattice assumption (the composite
   ML-DSA signatures). It holds while either half holds.
-- `Resistant`: rests on neither (ML-DSA, SLH-DSA, HSS/LMS).
+- `Resistant`: rests only on lattice (Module-LWE, Module-SIS) or
+  hash-function (SHA-2, Keccak, BLAKE2) assumptions, and on at least one of
+  them (ML-DSA, SLH-DSA, HSS/LMS).
 
 Limits. The report covers keys that have been opened as a key object; it does
 not discover keys in a device or service. It records what the algorithm rests
@@ -187,9 +191,9 @@ old and new material, then record the cutover and retirement dates. Ask
 vendors for replacement plans where the current device or service lacks the
 required mechanism.
 
-Hybrid key agreement, a larger ML-KEM, and runtime agility are IronCrypto
-work that does not exist in a released IronCrypto yet; IronKeys' key
-agreement is classical today. Hybrid and ML-KEM custody are not designed here.
+The MLKEM1024-P384 hybrid KEM and runtime assumption agility are available
+from the next IronCrypto release; IronKeys' key agreement is classical today.
+Hybrid and ML-KEM custody are not designed here.
 
 ### Operational controls
 

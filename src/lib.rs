@@ -112,13 +112,17 @@ impl AgreementAlgorithm {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum QuantumExposure {
-    /// Rests on RSA or elliptic-curve discrete logarithms and on nothing that
-    /// resists a quantum computer. Plan its replacement.
+    /// Rests on RSA or elliptic-curve discrete logarithms with no lattice
+    /// assumption beside them. Plan its replacement. Also the class for
+    /// anything that is neither `Hybrid` nor `Resistant`: an empty set of
+    /// assumptions, and any set holding an assumption IronKeys has not
+    /// classified, unless that set is `Hybrid`.
     Vulnerable,
     /// Combines a quantum-vulnerable assumption with a lattice one. It holds
     /// while either half holds, so it is no weaker than the lattice half.
     Hybrid,
-    /// Rests on no assumption a quantum computer is known to break.
+    /// Rests only on lattice (Module-LWE, Module-SIS) or hash-function
+    /// (SHA-2, Keccak, BLAKE2) assumptions, and on at least one of them.
     Resistant,
 }
 
