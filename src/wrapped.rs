@@ -1329,6 +1329,91 @@ mod tests {
         );
     }
 
+    fn unwrap_error(
+        sealer: Arc<Counting>,
+        blob: &[u8],
+    ) -> std::result::Result<ErrorKind, &'static str> {
+        let mut sig = [0u8; 64];
+        match WrappedSigner::open_sealed(sealer, blob, CONTEXT, CustodyPolicy::Any) {
+            Err(e) => Err(match e.kind() {
+                ErrorKind::InvalidParameter => "refused at open",
+                _ => "refused at open, other kind",
+            }),
+            Ok(k) => Ok(k
+                .sign(SignatureAlgorithm::Ed25519, b"m", &mut rng(), &mut sig)
+                .unwrap_err()
+                .kind()),
+        }
+    }
+
+    /// Pins what a bare alias does: a key deleted and recreated under the
+    /// same alias keeps its identity, so an old blob passes the pre-check,
+    /// reaches the module (a prompt on a per-use key) and fails there.
+    #[test]
+    fn a_recreated_key_under_a_bare_alias_is_asked_before_it_refuses() {
+        let old = Counting::new(b"alias");
+        let key = WrappedSigner::generate_sealed(old.clone(), CONTEXT, CustodyPolicy::Any).unwrap();
+        // The blob names the key by SHA-256 of the bare alias, as it always
+        // has: blobs written before generations mean the same.
+        let digest = ic_hash::Sha256::digest(b"alias").unwrap();
+        assert_eq!(&key.blob()[8..40], digest.as_ref());
+        let recreated = Counting::new(b"alias");
+        assert_eq!(
+            unwrap_error(recreated.clone(), key.blob()),
+            Ok(ErrorKind::AuthenticationFailed)
+        );
+        assert_eq!(recreated.opens.load(Ordering::SeqCst), 1);
+    }
+
+    /// With a generation in the identity, the same replacement is refused
+    /// before the sealer is asked, and a sealer of the same generation still
+    /// opens the blob.
+    #[test]
+    fn a_blob_names_the_key_generation_and_a_new_generation_is_refused_unasked() {
+        use crate::sealer::{GENERATION_LEN, Generation};
+        let g1 = Generation::from_bytes([7; GENERATION_LEN]);
+        let g2 = Generation::from_bytes([8; GENERATION_LEN]);
+        let id1 = g1.identity(b"alias").unwrap();
+        let first = Counting::new(&id1);
+        let key =
+            WrappedSigner::generate_sealed(first.clone(), CONTEXT, CustodyPolicy::Any).unwrap();
+        assert_eq!(key.blob().len(), SEALED_BLOB_LEN);
+        let digest = ic_hash::Sha256::digest(&id1).unwrap();
+        assert_eq!(&key.blob()[8..40], digest.as_ref());
+
+        // Same alias, same generation (the app reopened the key): opens.
+        let same = Counting::new(&id1);
+        assert_eq!(
+            unwrap_error(same.clone(), key.blob()),
+            Ok(ErrorKind::AuthenticationFailed)
+        );
+        assert_eq!(same.opens.load(Ordering::SeqCst), 1);
+
+        // Same alias, new generation: refused before any open.
+        let next = Counting::new(&g2.identity(b"alias").unwrap());
+        assert_eq!(
+            unwrap_error(next.clone(), key.blob()),
+            Err("refused at open")
+        );
+        assert_eq!(next.opens.load(Ordering::SeqCst), 0);
+
+        // A sealer with no generation (the bare alias) refuses it too, and
+        // the reverse: an old bare-alias blob is refused by a generation.
+        let bare = Counting::new(b"alias");
+        assert_eq!(
+            unwrap_error(bare.clone(), key.blob()),
+            Err("refused at open")
+        );
+        let old =
+            WrappedSigner::generate_sealed(bare.clone(), CONTEXT, CustodyPolicy::Any).unwrap();
+        let gen_sealer = Counting::new(&id1);
+        assert_eq!(
+            unwrap_error(gen_sealer.clone(), old.blob()),
+            Err("refused at open")
+        );
+        assert_eq!(gen_sealer.opens.load(Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn the_two_schemes_do_not_open_each_others_blobs() {
         let sealer = Counting::new(b"k");

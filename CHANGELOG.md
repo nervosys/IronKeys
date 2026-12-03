@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `sealer::Generation` and `android::create_sealer_generation`,
+  `AndroidSealer::open_generation`: a 16-byte tag, drawn from IronCrypto's
+  `Rng::from_os()`, that the app stores and that `key_identity` then
+  includes, so a scheme-2 blob sealed before a key was replaced is refused
+  before any prompt. The Keystore cannot hold the tag (no API stores
+  application data with an AES key), so a key replaced outside this crate or
+  a lost tag is not covered; `docs/DESIGN.md` has the table. `create_sealer`,
+  `AndroidSealer::open`, IKSL version 1 and scheme-2 blobs are unchanged.
 - Per-use authentication and hardware sealing on mobile (owner decisions of
   2026-12-03; `docs/DESIGN.md`):
   - `AccessPolicy::user_presence()` now asks on **every use**, on both

@@ -8,7 +8,8 @@
 //! only through the module, under its access policy.
 //!
 //! The Android Keystore implements it with an AES-256-GCM key
-//! (`android::AndroidSealer`). There is no Apple implementation: the Secure
+//! (`android::AndroidSealer`). Its identity is the alias, which a recreated
+//! key shares; see [`Generation`] for the limit and the partial remedy. There is no Apple implementation: the Secure
 //! Enclave holds P-256 keys only, not AES keys.
 //!
 //! # Sealed format, version 1
@@ -32,6 +33,94 @@
 //! this code.
 
 use crate::{Custody, Error, ErrorKind, Provider, Result};
+
+/// The length of a [`Generation`].
+pub const GENERATION_LEN: usize = 16;
+
+/// Names one generation of a key that lives under a reusable name.
+///
+/// Sixteen random bytes drawn when a key is created (by
+/// [`Generation::draw`], from IronCrypto's `Rng::from_os()`), kept by the
+/// application, and folded into [`SymmetricSealer::key_identity`] by
+/// [`Generation::identity`]. A scheme-2 wrapped blob names its key by the
+/// SHA-256 of that identity, so a blob sealed under one generation is
+/// refused by a sealer of another before the module is asked and before any
+/// prompt.
+///
+/// # What this does and does not bind
+///
+/// No Android API stores application data with an AES Keystore key
+/// (`KeyGenParameterSpec.Builder` has no such setter; an attestation
+/// challenge is refused for symmetric keys; `KeyInfo` reports only what the
+/// key was configured with). The generation is therefore **not** bound to
+/// the key. It is a record the application keeps next to the key, and it
+/// closes exactly this failure: the key is replaced through
+/// `android::create_sealer_generation` (which draws a new generation),
+/// the application stores the new generation, and an older blob arrives.
+/// It does **not** close a key replaced outside this crate (the
+/// application, or another library, calling the Keystore directly under the
+/// same alias, with the old generation still on record), nor a lost record.
+/// In those cases the old behaviour remains: the check passes, the user is
+/// prompted, and `open` refuses with `AuthenticationFailed`. Nothing is
+/// ever opened that should not be; the cost is a needless prompt.
+///
+/// A sealer without a generation keeps the bare-alias identity, so blobs
+/// written before this existed mean what they always did.
+///
+/// IKSL values themselves name no key (version 1 has no key field), so
+/// `open` on a raw IKSL value has no pre-check at all: keep the identity
+/// beside the value if you need one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Generation([u8; GENERATION_LEN]);
+
+impl core::fmt::Debug for Generation {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // Public data, but short: the first four bytes tell two apart.
+        write!(
+            f,
+            "Generation({:02x}{:02x}{:02x}{:02x}..)",
+            self.0[0], self.0[1], self.0[2], self.0[3]
+        )
+    }
+}
+
+impl Generation {
+    /// A generation from stored bytes.
+    pub const fn from_bytes(bytes: [u8; GENERATION_LEN]) -> Self {
+        Self(bytes)
+    }
+
+    /// The bytes to store.
+    pub const fn as_bytes(&self) -> &[u8; GENERATION_LEN] {
+        &self.0
+    }
+
+    /// Draw a fresh generation from the operating system through
+    /// IronCrypto's DRBG.
+    #[cfg(feature = "wrapped")]
+    pub fn draw() -> Result<Self> {
+        let mut g = [0u8; GENERATION_LEN];
+        ic_drbg::Rng::from_os()?.fill(&mut g)?;
+        Ok(Self(g))
+    }
+
+    /// The key identity for `alias` in this generation: a domain label, the
+    /// alias length as a 32-bit big-endian integer, the alias, then the
+    /// generation. The length keeps one alias from running into another's
+    /// tag, and the label keeps the result apart from a bare alias.
+    pub fn identity(&self, alias: &[u8]) -> Result<Vec<u8>> {
+        let len = u32::try_from(alias.len())
+            .map_err(|_| Error::new(ErrorKind::InvalidLength, "the alias is too long"))?;
+        let mut v = Vec::with_capacity(GENERATION_LABEL.len() + 4 + alias.len() + GENERATION_LEN);
+        v.extend_from_slice(GENERATION_LABEL);
+        v.extend_from_slice(&len.to_be_bytes());
+        v.extend_from_slice(alias);
+        v.extend_from_slice(&self.0);
+        Ok(v)
+    }
+}
+
+const GENERATION_LABEL: &[u8] = b"ironkeys-sealer-generation-v1\0";
 
 /// A symmetric AEAD algorithm a [`SymmetricSealer`] uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,8 +157,16 @@ pub trait SymmetricSealer: Send + Sync {
     fn provider(&self) -> Provider;
 
     /// Bytes that name the key within its provider (for the Android Keystore,
-    /// its alias). Public; used to refuse a sealed value meant for another
-    /// key before the module is asked, and so before any prompt.
+    /// its alias, or the alias with a [`Generation`]). Public; used to refuse
+    /// a sealed value meant for another key before the module is asked, and
+    /// so before any prompt.
+    ///
+    /// A bare alias names a slot, not a key: a key deleted and recreated
+    /// under the same alias has the same identity, so a value sealed under
+    /// the old key passes that check, costs a prompt, and is refused only by
+    /// `open` with `AuthenticationFailed`. An identity built with
+    /// [`Generation::identity`] changes whenever the generation changes; see
+    /// [`Generation`] for what that does and does not cover.
     fn key_identity(&self) -> &[u8];
 
     /// Seal `plaintext` under `aad`, returning the sealed form (version 1,
@@ -406,6 +503,40 @@ mod tests {
         let mut out = [0xaau8; 33];
         assert!(s.open(b"ctx", &longer, &mut out).is_err());
         assert!(no_plaintext(&out));
+    }
+
+    #[test]
+    fn a_generation_identity_depends_on_every_input_and_never_equals_an_alias() {
+        let a = Generation::from_bytes([1; GENERATION_LEN]);
+        let b = Generation::from_bytes([2; GENERATION_LEN]);
+        let id = a.identity(b"alias").unwrap();
+        assert_eq!(id, a.identity(b"alias").unwrap());
+        assert_ne!(id, b.identity(b"alias").unwrap());
+        assert_ne!(id, a.identity(b"alias2").unwrap());
+        assert_ne!(id, b"alias".to_vec());
+        // One flipped bit of the generation changes the identity.
+        for i in 0..GENERATION_LEN {
+            for bit in 0..8 {
+                let mut g = [1u8; GENERATION_LEN];
+                g[i] ^= 1 << bit;
+                assert_ne!(Generation::from_bytes(g).identity(b"alias").unwrap(), id);
+            }
+        }
+        // The alias length is part of the identity, so an alias ending in
+        // what looks like tag bytes is a different identity.
+        let long_alias = [b"alias".as_slice(), &[1u8; GENERATION_LEN]].concat();
+        assert_ne!(a.identity(&long_alias).unwrap(), id);
+        assert_eq!(&id[GENERATION_LABEL.len()..][..4], &5u32.to_be_bytes());
+        assert_eq!(a.as_bytes(), &[1; GENERATION_LEN]);
+    }
+
+    #[test]
+    fn drawn_generations_differ() {
+        let seen: std::collections::HashSet<[u8; GENERATION_LEN]> = (0..64)
+            .map(|_| *Generation::draw().unwrap().as_bytes())
+            .collect();
+        assert_eq!(seen.len(), 64);
+        assert!(seen.iter().all(|g| g.iter().any(|&b| b != 0)));
     }
 
     #[test]
