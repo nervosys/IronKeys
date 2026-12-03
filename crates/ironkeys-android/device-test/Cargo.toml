@@ -1,0 +1,24 @@
+# The Android provider's device test: a shared library loaded into a Java VM
+# (app_process on an emulator or device) by java/IkDeviceTest.java. Run it
+# with scripts/test-android-emulator.sh. Not a workspace member: it builds
+# only for Android targets.
+[package]
+name = "ironkeys-device-test"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+ironkeys = { path = "../../..", features = ["android"] }
+ironkeys-android = { path = ".." }
+ic-core = { version = ">=0.4.0, <0.5" }
+ic-ec = { version = ">=0.4.0, <0.5" }
+ic-sig = { version = ">=0.4.0, <0.5" }
+ic-drbg = { version = ">=0.4.0, <0.5" }

@@ -17,6 +17,7 @@ members = [
     "crates/ironkeys-tpm2",
     "crates/ironkeys-kms",
     "crates/ironkeys-apple",
+    "crates/ironkeys-android",
 ]
 
 [dependencies]
@@ -56,6 +57,11 @@ ironkeys-cng = { path = "crates/ironkeys-cng", version = "0.2.0", optional = tru
 # Secure Enclave). Builds nothing on other systems.
 [target.'cfg(target_vendor = "apple")'.dependencies]
 ironkeys-apple = { path = "crates/ironkeys-apple", version = "0.2.0", optional = true }
+
+# The Android provider: the native JNI boundary to the Android Keystore.
+# Builds nothing on other systems.
+[target.'cfg(target_os = "android")'.dependencies]
+ironkeys-android = { path = "crates/ironkeys-android", version = "0.2.0", optional = true }
 
 # The software provider's tests build a key and verify what it signs.
 [dev-dependencies]
@@ -99,7 +105,7 @@ wrapped = [
 apple = ["wrapped", "dep:ironkeys-apple"]
 # The Android provider: keys in the Android Keystore through JNI. Builds
 # nothing but the shared parts on other systems.
-android = ["wrapped"]
+android = ["wrapped", "dep:ironkeys-android"]
 
 [lints.rust]
 unsafe_code = "forbid"

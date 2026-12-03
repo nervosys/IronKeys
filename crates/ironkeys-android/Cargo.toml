@@ -1,0 +1,11 @@
+[package]
+name = "ironkeys-android"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+license = "AGPL-3.0-or-later"
+description = "Minimal hand-declared JNI boundary to the Android Keystore for IronKeys"
+repository = "https://github.com/nervosys/IronKeys"
+readme = "README.md"
+keywords = ["cryptography", "ironsecurity", "android", "keystore"]
+categories = ["cryptography"]
