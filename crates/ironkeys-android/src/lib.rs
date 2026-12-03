@@ -7,8 +7,9 @@
 //! `KeyInfo`, sign, agree, seal and open with AES-GCM, delete. Each private-
 //! or secret-key operation can also be split in two ([`Operation`]): the
 //! Java object is initialized first and handed to the app inside a
-//! `BiometricPrompt.CryptoObject`, and finished after the user authenticates. Every call checks for a pending Java
-//! exception and reports it as [`Error::Java`] with the exception's class.
+//! `BiometricPrompt.CryptoObject`, and finished after the user
+//! authenticates. Every call checks for a pending Java exception and reports
+//! it as [`Error::Java`] with the exception's class.
 //!
 //! With `ironkeys-pkcs11`, `ironkeys-cng` and `ironkeys-apple`, this is the
 //! only IronKeys code that contains `unsafe`. It performs no cryptography: the
