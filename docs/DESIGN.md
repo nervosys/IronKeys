@@ -181,11 +181,42 @@ cryptography", and urges industry and government to "expeditiously upgrade".
 It adds no new obligations that this project knows of.
 [Joint statement](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662453/joint-statement-from-oncd-nsa-and-cisa-on-recent-advances-in-cryptographic-and/)
 NSA also published a companion Cybersecurity Advisory, "Immediate Actions to
-Push Toward Post-Quantum". This project has not read it, and attributes no
-requirement to it.
+Push Toward Post-Quantum", PP-26-4956, December 2026, Ver 1.0
+([PDF](https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF),
+SHA-256 `5a77407358a0a585ac3821895e3aeba12503cc3f55a0ee152f4c0d1ebbce786a`,
+the copy the owner supplied on 2026-12-03). It orders six actions. The table
+below maps each to what IronKeys does and what stays with the operator. It
+describes a library, not a system: nothing here has been assessed against the
+advisory, and IronKeys does not claim to meet it. The advisory's own
+disclaimer applies: "this guidance shall not be used for advertising or
+product endorsement purposes."
 
-<!-- TODO(advisory-csa): map the companion advisory's specific actions to the
-     inventory below once the owner supplies the PDF. -->
+| CSA action | What IronKeys does | What is the operator's |
+| --- | --- | --- |
+| 1. "Inventory where cryptography is currently used" | `ironkeys::inventory` reports each opened key's algorithm, role, custody class and `QuantumExposure` (below). The action asks for "particularly checking for algorithms not approved in CNSA 2.0 or CNSA 1.0 (e.g., DSA, elliptic curves other than P-384 or P-521 for ECDH or ECDSA, EdDSA, ...)". IronKeys' device, CNG and KMS keys are P-384 (CNSA 1.0, Table II). The Apple and Android providers' P-256 keys, including the Secure Enclave key, the Android Keystore's Ed25519 and X25519 keys, and the wrapped Ed25519 and X25519 identities are in neither table: they are quantum-vulnerable and non-CNSA. | The system inventory: which products hold which keys, their owners, "make/model/patch level", and which systems need long-term protection. IronKeys sees only keys a caller has opened. |
+| 2. "Move TLS services to TLS 1.3 with approved crypto profiles" | IronKeys runs no TLS service. Its one TLS client, to AWS KMS, is TLS 1.3 through IronSocketLayer's `Profile::Default`, hybrid post-quantum key exchange first. With `IRONKEYS_KMS_FIPS=1` it narrows to P-384 or P-256 and AES-GCM, classical only; offering SecP384r1MLKEM1024 there is planned (KEY-5) and waits on checking what the FIPS endpoints accept. | The KMS endpoint and every TLS service in the system. |
+| 3. "Stand up PQC Certificate Authorities and roots of trust" | Nothing: IronKeys runs no CA. It holds the keys a CA signs with, and a root's key in a PKCS#11 HSM, TPM, CNG or KMS is P-384, the base size the action names for roots. No provider but the software one holds an ML-DSA key today. | Standing up the CA and its roots, with IronPKI or another CA. |
+| 4. "Replace or reconfigure certificates, PKI, and code signing" | The software provider can hold ML-DSA-87, the composite ML-DSA signatures and SLH-DSA in memory; the device providers sign with P-384 only. **Planned, not built (owner decision D6):** IronKeys is to be the stack's firmware and code-signing point, signing with stateful LMS/HSS in an HSM that keeps the one-time-key state (PKCS#11 3.2's HSS mechanism; KEY-3). Today IronKeys has no stateful signer and IronCrypto verifies HSS/LMS only. | Re-signing software and firmware, reissuing certificates, retiring old chains, and tracking "which teams own each certificate or signing process". |
+| 5. "Update and upgrade software and firmware to enable PQC" | The KMS client offers ML-DSA-65 signing outside the `Signer` interface; ML-DSA-65 is not in Table I, which names ML-DSA-87. Exposing ML-DSA-87 as a `Signer` (KEY-1) and PKCS#11 ML-DSA (KEY-2) are planned. IronKeys has no exclusive CNSA profile of its own and does not restrict algorithms to one: the host's `CustodyPolicy` limits where keys may live, and the caller chooses the algorithms. | Updating HSM, TPM and phone firmware, and choosing keys and policies that use only the approved profile. |
+| 6. "Triage non-upgradable systems and add live detection for residual weak cryptography" | The inventory's `Vulnerable` class marks the keys a mitigation plan must cover. IronKeys does no traffic detection. | Mitigation plans, isolation and live detection. Devices that offer only P-256 (Secure Enclave, most Keystores) belong in the plan. |
+
+Against the advisory's appendix:
+
+- **Table I (CNSA 2.0).** No IronKeys device provider holds ML-KEM-1024 or
+  ML-DSA-87 keys yet; only the software provider can hold ML-DSA-87. For the
+  row "Leighton-Micali Signature (LMS) & Xtended Merkle Signature Scheme
+  (XMSS)", "Asymmetric algorithm for digitally signing firmware and software",
+  IronKeys is the planned signing point (D6, KEY-3): HSS/LMS keys held in an
+  HSM that keeps their state. It is not built. Under the stack's rule, a
+  national-security signature is ML-DSA-87 together with ECDSA P-384, never
+  ML-DSA alone.
+- **Table II (CNSA 1.0).** The PKCS#11, TPM 2.0, CNG and KMS keys are ECDSA
+  and ECDH on P-384. The mobile providers' P-256 keys, and Ed25519 and X25519,
+  are not in the table.
+
+Neither IronKeys nor IronCrypto is CMVP validated. A device may perform the
+private-key operation in a validated module, which IronKeys cannot establish.
+KEY-1 to KEY-5 are the stack's advisory work items of 2026-12-03.
 
 These are NSS requirements. IronKeys is not an NSS and nothing here says a
 deployment meets them. The inventory is the part of them that custody can
