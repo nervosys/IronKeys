@@ -13,8 +13,10 @@ transcribed from the NDK's `jni.h` and checked slot by slot.
 
 No Android API stores application data with an AES Keystore key, so a key
 deleted and recreated under the same alias cannot be told from the old one by
-the key itself; `ironkeys` offers a generation tag the app keeps beside it
-(`docs/DESIGN.md` in `ironkeys`, "Replacing a sealer key under the same
+the key itself. `ironkeys` therefore creates every AES key with a generation
+(`create_sealer` returns it) that the app stores beside the alias
+and passes back on open; every sealed value carries a reference derived from
+both (`docs/DESIGN.md` in `ironkeys`, "Replacing a sealer key under the same
 alias").
 
 **Status: compile-only.** Built for `x86_64-linux-android` and
