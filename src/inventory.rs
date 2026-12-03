@@ -164,6 +164,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn resistant_needs_a_known_post_quantum_basis() {
+        use ic_ontology::Assumption as A;
+        let of = |s: &[A]| QuantumExposure::of_set(s.iter().copied());
+        assert_eq!(of(&[]), QuantumExposure::Vulnerable);
+        assert_eq!(of(&[A::Aes]), QuantumExposure::Vulnerable);
+        assert_eq!(of(&[A::Rsa]), QuantumExposure::Vulnerable);
+        assert_eq!(
+            of(&[A::EcDiscreteLog, A::Sha2]),
+            QuantumExposure::Vulnerable
+        );
+        // a lattice assumption beside an unclassified one is not vouched for
+        assert_eq!(of(&[A::ModuleLwe, A::Aes]), QuantumExposure::Vulnerable);
+        assert_eq!(
+            of(&[A::ModuleLwe, A::ModuleSis]),
+            QuantumExposure::Resistant
+        );
+        assert_eq!(of(&[A::Sha2]), QuantumExposure::Resistant);
+        assert_eq!(of(&[A::Keccak, A::Sha2]), QuantumExposure::Resistant);
+        assert_eq!(of(&[A::Rsa, A::ModuleLwe]), QuantumExposure::Hybrid);
+    }
+
     struct Fake;
     impl Signer for Fake {
         fn algorithms(&self) -> &[SignatureAlgorithm] {

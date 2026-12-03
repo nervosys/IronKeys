@@ -126,15 +126,35 @@ impl QuantumExposure {
     /// The exposure of the ontology entry `id`, or `None` if the ontology
     /// has no such entry. An unknown algorithm is never reported as safe.
     pub fn of(id: &str) -> Option<Self> {
-        use ic_ontology::Assumption;
         let set = ic_ontology::rests_on(id)?;
-        let broken = set.contains(Assumption::Rsa) || set.contains(Assumption::EcDiscreteLog);
-        let lattice = set.contains(Assumption::ModuleLwe) || set.contains(Assumption::ModuleSis);
-        Some(match (broken, lattice) {
-            (true, true) => Self::Hybrid,
-            (true, false) => Self::Vulnerable,
-            (false, _) => Self::Resistant,
-        })
+        Some(Self::of_set(set.iter()))
+    }
+
+    /// The exposure of something that rests on exactly these assumptions.
+    ///
+    /// `Resistant` is positive: it needs a non-empty set in which every
+    /// assumption is a known post-quantum basis (the lattice assumptions, or
+    /// the hash-function ones that hash-based signatures rest on). Anything
+    /// else, an empty set and an assumption this code has not classified
+    /// included, is `Vulnerable`, so a new assumption is looked at before it
+    /// is trusted. A classical public-key assumption beside a lattice one is
+    /// `Hybrid`.
+    pub fn of_set(set: impl IntoIterator<Item = ic_ontology::Assumption>) -> Self {
+        use ic_ontology::Assumption as A;
+        let (mut classical, mut lattice, mut hash, mut other) = (false, false, false, false);
+        for a in set {
+            match a {
+                A::Rsa | A::EcDiscreteLog => classical = true,
+                A::ModuleLwe | A::ModuleSis => lattice = true,
+                A::Sha2 | A::Keccak | A::Blake2 => hash = true,
+                _ => other = true,
+            }
+        }
+        match (classical, lattice, hash, other) {
+            (true, true, _, _) => Self::Hybrid,
+            (false, _, _, false) if lattice || hash => Self::Resistant,
+            _ => Self::Vulnerable,
+        }
     }
 
     /// The identifier used in reports.
