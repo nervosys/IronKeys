@@ -257,6 +257,71 @@ needs an ECDH plus a software KDF and AEAD. Apple keeps scheme 1 (P-256 ECDH
 to an Enclave key): the Enclave holds no AES keys, and the system prompts
 inside `SecKeyCopyKeyExchangeResult`, so no two-phase flow is needed there.
 
+### Replacing a sealer key under the same alias
+
+A wrapped blob (scheme 2) names its key by the SHA-256 of
+`SymmetricSealer::key_identity`. For `AndroidSealer::open` that identity is
+the alias, which names a slot, not a key. If the key is deleted (or
+invalidated, for example by a biometric enrollment change on a key made with
+`BiometryCurrentSet`) and recreated under the same alias, an old blob still
+matches, so on a per-use key the app shows a `BiometricPrompt` and the open
+then fails with `AuthenticationFailed`. Nothing is opened that should not
+be; the cost is a needless prompt. A raw IKSL value is worse off only in
+that its version-1 header names no key at all, so there is no pre-check.
+
+**What the Android API offers for binding a tag to the key.** None of it
+fits an AES key:
+
+- `KeyGenParameterSpec.Builder` has no setter for application data. The one
+  `byte[]` setter, `setAttestationChallenge`, is for key pairs: "If
+  getAttestationChallenge() returns non-null and the spec is used to
+  generate a symmetric (AES or HMAC) key, KeyGenerator.generateKey() will
+  throw InvalidAlgorithmParameterException."
+  <https://developer.android.com/reference/android/security/keystore/KeyGenParameterSpec.Builder>
+- `KeyInfo` reports what the key was configured with (purposes, modes,
+  authentication, security level, validity dates, alias); no application
+  data. <https://developer.android.com/reference/android/security/keystore/KeyInfo>
+- `KeyStore.getCreationDate(alias)` exists, but the page says only "Returns
+  the creation date of the entry identified by the given alias", with no
+  statement of resolution, uniqueness, or stability across key-blob
+  upgrades. A spurious change would make every blob refuse. Not used.
+  <https://developer.android.com/reference/java/security/KeyStore>
+- `setKeyValidityStart` and the end dates are stored with the key and
+  readable through `KeyInfo` without authentication, so a 40-bit tag could
+  be encoded as a past date. The documentation promises neither the
+  precision nor that a date in the distant past is accepted unchanged, and
+  it would abuse a validity field. Not used; it could be tested on a device.
+
+So the tag **cannot be bound to the Keystore key**. What this crate offers
+is a record the application keeps beside the key:
+
+- `sealer::Generation` is 16 bytes from IronCrypto's `Rng::from_os()`.
+  `android::create_sealer_generation` draws one before touching the
+  Keystore and returns it; the app stores it. `AndroidSealer::open_generation`
+  takes it back, and `key_identity` becomes a labelled, length-prefixed
+  encoding of the alias and the generation.
+- `create_sealer` and `AndroidSealer::open` are unchanged: identity is the
+  bare alias, and every blob written so far means what it did. A sealer of
+  one kind refuses the other kind's blobs at the pre-check (before any
+  prompt); an old blob is not read as belonging to a generation.
+
+| Failure | Closed? |
+| --- | --- |
+| Key replaced through `create_sealer_generation`, new generation stored, old scheme-2 blob arrives | Yes: refused at open, before the Keystore, no prompt |
+| Key invalidated, then recreated through `create_sealer_generation` | Yes, as above |
+| Key replaced by other code calling the Keystore under the alias, old generation still on record | No: prompt, then `AuthenticationFailed` |
+| Application loses the stored generation | Not recoverable by this crate; the key and blobs are intact, but the identity cannot be rebuilt |
+| Raw IKSL values | No pre-check in version 1 (no key field). The caller keeps `key_identity` beside the value |
+| An attacker who can run code in the app | Not a goal: such code can use the key through the Keystore anyway |
+
+Not changed: the IKSL version-1 and scheme-2 formats. Putting the
+generation in the IKSL header would be a new IKSL version and, since a
+scheme-2 blob embeds an IKSL value, a new blob length.
+
+Unverified without a device: that `create_sealer` replaces an existing alias
+(the Keystore's documented replacement behaviour is relied on, as before),
+and the whole Android path is compile-checked only.
+
 ### Symmetric sealer
 
 `SymmetricSealer` (`src/sealer.rs`) seals and opens short secrets with an

@@ -11,6 +11,12 @@ This crate contains `unsafe` code, confined to the JNI calls. Use it through
 `ironkeys` with the `android` feature. The JNI function-table layout is
 transcribed from the NDK's `jni.h` and checked slot by slot.
 
+No Android API stores application data with an AES Keystore key, so a key
+deleted and recreated under the same alias cannot be told from the old one by
+the key itself; `ironkeys` offers a generation tag the app keeps beside it
+(`docs/DESIGN.md` in `ironkeys`, "Replacing a sealer key under the same
+alias").
+
 **Status: compile-only.** Built for `x86_64-linux-android` and
 `aarch64-linux-android` and never run. `device-test/`, run on an emulator by
 `ironkeys`' `scripts/test-android-emulator.sh`, is built and has not been
