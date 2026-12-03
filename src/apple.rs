@@ -30,6 +30,34 @@
 //! of its own: the system shows the prompt the key's access control asks
 //! for.
 //!
+//! # Every use asks
+//!
+//! Under [`AccessPolicy::user_presence`] the system asks on **every**
+//! private-key operation. IronKeys never passes an `LAContext`
+//! (`kSecUseAuthenticationContext`) when it finds or uses a key, so there is
+//! no authenticated context for a second operation to reuse, and it sets no
+//! reuse duration. One authentication covering several operations was
+//! considered and decided against (`docs/DESIGN.md`). No two-phase flow is
+//! needed here, unlike Android: the prompt happens inside
+//! `SecKeyCreateSignature` or `SecKeyCopyKeyExchangeResult`, which is why a
+//! wrapped identity on Apple platforms stays sealed to an Enclave agreement
+//! key ([`crate::wrapped`], scheme 1).
+//!
+//! # No symmetric sealer
+//!
+//! The Secure Enclave holds P-256 keys only, not AES keys, so this provider
+//! has no [`crate::SymmetricSealer`]. Sealing data at rest under an Enclave
+//! key goes through an agreement, as [`crate::wrapped`] does.
+//!
+//! # The Keychain backing
+//!
+//! [`Backing::Keychain`] exists for the simulator and for Macs without a
+//! Secure Enclave (Intel Macs without a T2 chip), so that an app can still
+//! run and be tested there. It is chosen only explicitly: [`create`] never
+//! falls back to it when the Enclave is missing or refuses, and the
+//! `Hardware`, `NonExportable` and `DeclaredValidated` policies refuse a
+//! Keychain key.
+//!
 //! # Entitlements
 //!
 //! The data-protection keychain and the Secure Enclave need a signed app with
@@ -39,9 +67,10 @@
 //!
 //! # Status
 //!
-//! Compile-only: this module has been type-checked for `aarch64-apple-ios`
-//! and `aarch64-apple-darwin`, never linked or run. Its tests run on a Mac
-//! with `IRONKEYS_TEST_APPLE=1`.
+//! Built, linked and unit-tested on macOS in CI (no Keychain or Secure
+//! Enclave operation is exercised there); iOS type-checked only; the device
+//! test (`tests/apple.rs`) needs a Mac with `IRONKEYS_TEST_APPLE=1` and has
+//! not been run.
 
 use crate::access::AccessPolicy;
 use crate::declared::apple_provider;
@@ -62,8 +91,10 @@ pub enum Backing {
     /// In the Secure Enclave: hardware custody, P-256 only. Needs Apple
     /// silicon, an A7 or later iPhone or iPad, or a Mac with a T2 chip.
     SecureEnclave,
-    /// In the Keychain, in software: for Macs and simulators without an
-    /// Enclave. Software custody; the Hardware policy refuses it.
+    /// In the Keychain, in software: for the simulator and Macs without an
+    /// Enclave. Software custody; the `Hardware`, `NonExportable` and
+    /// `DeclaredValidated` policies refuse it. Explicit opt-in only: nothing
+    /// falls back to it.
     Keychain,
 }
 
@@ -477,17 +508,26 @@ mod tests {
             ),
             Err(OpenError::Policy)
         ));
-        assert!(matches!(
-            create(
-                "absent",
-                None,
-                Role::Sign,
-                Backing::Keychain,
-                &AccessPolicy::NONE,
-                CustodyPolicy::Hardware
-            ),
-            Err(OpenError::Policy)
-        ));
+        // The Keychain backing is software custody and exportable in the
+        // policy's sense: every policy stricter than Any refuses it, so it
+        // is never a quiet substitute for the Enclave.
+        for policy in [
+            CustodyPolicy::Hardware,
+            CustodyPolicy::NonExportable,
+            CustodyPolicy::DeclaredValidated,
+        ] {
+            assert!(matches!(
+                create(
+                    "absent",
+                    None,
+                    Role::Sign,
+                    Backing::Keychain,
+                    &AccessPolicy::NONE,
+                    policy
+                ),
+                Err(OpenError::Policy)
+            ));
+        }
     }
 
     #[test]
