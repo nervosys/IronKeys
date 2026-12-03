@@ -6,12 +6,16 @@
   Android sealer keys (owner decisions of 2026-12-03; `docs/DESIGN.md`,
   "Replacing a sealer key under the same alias"):
   - `sealer::Generation`: 16 bytes drawn from IronCrypto's `Rng::from_os()`
-    that the app stores beside the alias. `android::create_sealer_generation`
+    that the app stores beside the alias. `android::create_sealer`
     creates the key and returns the report and the generation;
-    `AndroidSealer::open_generation` takes the alias and the generation.
-    **Removed** (never released): `create_sealer`, `AndroidSealer::open`,
-    `SymmetricSealer::key_identity`. The trait now has `key_ref()`, the
-    SHA-256 of `Generation::identity(alias)`.
+    `AndroidSealer::open` takes the alias and the generation. The
+    bare-alias forms of both (no generation) are gone, not deprecated, so
+    there is one way to create and one to open; the two names are the ones
+    the bare forms had. (`AndroidSealer::open` the constructor and
+    `SymmetricSealer::open` the method share a name: `AndroidSealer::open(..)`
+    is the constructor, `sealer.open(..)` the method.)
+    **Removed**: `SymmetricSealer::key_identity`. The trait now has
+    `key_ref()`, the SHA-256 of `Generation::identity(alias)`.
   - IKSL version 1 now carries that 32-byte key reference at offset 8, so the
     IV moves to offset 40 and the overhead is 68 bytes. `open` refuses a
     value for another key or generation with `InvalidParameter` before the

@@ -126,7 +126,7 @@ signing.
      IronKeys shows no prompt: for a per-use key it prepares each operation
      and the app authenticates its `CryptoObject` with `BiometricPrompt`
      (see "Per-use authentication and hardware sealing on mobile"). An
-     AES-256-GCM key (`create_sealer_generation`, `AndroidSealer`) implements
+     AES-256-GCM key (`create_sealer`, `AndroidSealer`) implements
      `SymmetricSealer`. The app passes
      the `JavaVM` and `Context` from `ndk-context` or `android-activity`. Built for
      `x86_64-linux-android` and `aarch64-linux-android`; never run. The
@@ -270,11 +270,15 @@ should not be; the cost is a needless prompt.
 IronKeys closes that for every key it creates, by making a generation
 mandatory (owner decisions, 2026-12-03):
 
-- **One way to create, one way to open.** `android::create_sealer_generation`
+- **One way to create, one way to open.** `android::create_sealer`
   draws a `sealer::Generation` and returns it with the report;
-  `AndroidSealer::open_generation` takes the alias and that generation.
-  There is no sealer without one. (`create_sealer` and `AndroidSealer::open`,
-  which named a key by its bare alias, are removed, not deprecated.)
+  `AndroidSealer::open` takes the alias and that generation.
+  There is no sealer without one. The bare-alias forms of both, which named
+  a key by its alias alone, are removed, not deprecated; the names are the
+  ones those forms had. `AndroidSealer::open` the constructor shares its
+  name with `SymmetricSealer::open` the method: a path call
+  (`AndroidSealer::open(&keystore, ..)`) is the constructor, a method call
+  (`sealer.open(aad, ..)`) the trait method.
 - **A key reference in every sealed value.** The IKSL header carries
   SHA-256 of `Generation::identity(alias)`, a labelled, length-prefixed
   encoding of the alias and the generation. `open` compares it with the
@@ -332,13 +336,13 @@ value the key seals.
 
 | Failure | Closed? |
 | --- | --- |
-| Key replaced through `create_sealer_generation`, new generation stored, an old value (raw IKSL or scheme-2 blob) arrives | Yes: refused at open, before the Keystore, no prompt |
-| Key invalidated, then recreated through `create_sealer_generation` | Yes, as above |
+| Key replaced through `create_sealer`, new generation stored, an old value (raw IKSL or scheme-2 blob) arrives | Yes: refused at open, before the Keystore, no prompt |
+| Key invalidated, then recreated through `create_sealer` | Yes, as above |
 | Key replaced by other code calling the Keystore under the alias, old generation still on record | No: prompt, then `AuthenticationFailed` |
 | Application loses the stored generation | Not recoverable by this crate; the key and values are intact, but the reference cannot be rebuilt, so every value is refused |
 | An attacker who can run code in the app | Not a goal: such code can use the key through the Keystore anyway |
 
-Unverified without a device: that `create_sealer_generation` replaces an
+Unverified without a device: that `create_sealer` replaces an
 existing alias (the Keystore's documented replacement behaviour is relied
 on), that the pre-check in `AndroidSealer::open` and `prepare_open` runs
 before a prompt on a real per-use key (it is plain code ahead of the first
@@ -350,7 +354,7 @@ path, which is compile-checked only.
 `SymmetricSealer` (`src/sealer.rs`) seals and opens short secrets with an
 AEAD key that a platform holds; `custody()` is where the symmetric key
 lives. The plaintext is in process memory before sealing and after opening.
-`android::create_sealer_generation` and `AndroidSealer` implement it with an
+`android::create_sealer` and `AndroidSealer` implement it with an
 AES-256-GCM Keystore key under the same rules as the asymmetric keys:
 custody from `KeyInfo`, declarations by level, the policy rechecked after
 generation with the key deleted on refusal, and per-use authentication

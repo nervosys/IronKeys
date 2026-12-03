@@ -2,7 +2,7 @@
 //!
 //! [`Keystore`] wraps the app's Java VM. [`create`] generates a key,
 //! [`AndroidSigner`] implements [`Signer`] and [`AndroidKeyAgreement`]
-//! implements [`KeyAgreement`] over one, [`create_sealer_generation`] and
+//! implements [`KeyAgreement`] over one, [`create_sealer`] and
 //! [`AndroidSealer`] do the same for an AES-256-GCM key behind
 //! [`SymmetricSealer`], [`report`] reads what the Keystore says about a key,
 //! and [`delete`] removes it. Keys are generated in the
@@ -14,7 +14,7 @@
 //! | [`Role::AgreeP256`] | ECDH P-256; usable as a [`crate::wrapped`] wrapping key | API 31+ (`PURPOSE_AGREE_KEY`) |
 //! | [`Role::SignEd25519`] | Ed25519, native | API 33+ |
 //! | [`Role::AgreeX25519`] | X25519, native | API 33+ |
-//! | [`Role::SealAes256Gcm`] | AES-256-GCM, IV chosen by the Keystore, for [`AndroidSealer`] (made by [`create_sealer_generation`]) | API 30+ |
+//! | [`Role::SealAes256Gcm`] | AES-256-GCM, IV chosen by the Keystore, for [`AndroidSealer`] (made by [`create_sealer`]) | API 30+ |
 //!
 //! The provider's minimum is API 30 (Android 11), the first level with
 //! `setUserAuthenticationParameters`, which the access policies need. Below
@@ -32,14 +32,14 @@
 //!
 //! ```ignore
 //! use ironkeys::access::AccessPolicy;
-//! use ironkeys::android::{create_sealer_generation, AndroidSealer, StrongBox};
+//! use ironkeys::android::{create_sealer, AndroidSealer, StrongBox};
 //! use ironkeys::declared::KeystoreValidation;
 //! use ironkeys::sealer::Generation;
 //! use ironkeys::{CustodyPolicy, SymmetricSealer};
 //!
 //! // 1. Create. This replaces any key under the alias, and returns the
 //! //    report and a fresh generation.
-//! let (report, generation) = create_sealer_generation(
+//! let (report, generation) = create_sealer(
 //!     &keystore, "chat-seed", &AccessPolicy::user_presence(),
 //!     StrongBox::Prefer, KeystoreValidation::NONE, CustodyPolicy::Any,
 //! )?;
@@ -50,7 +50,7 @@
 //!
 //! // 3. Open takes both. Later runs read the stored bytes back.
 //! let generation = Generation::from_bytes(load("chat-seed.generation"));
-//! let sealer = AndroidSealer::open_generation(
+//! let sealer = AndroidSealer::open(
 //!     &keystore, "chat-seed", generation,
 //!     KeystoreValidation::NONE, CustodyPolicy::Any,
 //! )?;
@@ -409,7 +409,7 @@ fn is_unsupported(e: &JniError) -> bool {
 
 /// Generate a non-exportable key under `alias` for `role`, and return its
 /// public key (DER `SubjectPublicKeyInfo`) and what the Keystore reports
-/// about it. For an AES key use [`create_sealer_generation`].
+/// about it. For an AES key use [`create_sealer`].
 ///
 /// `access` is the caller's choice; see [`AccessPolicy::user_presence`] for
 /// the named preset and its trade-off. Creating a key that requires user
@@ -440,9 +440,7 @@ pub fn create(
     policy: CustodyPolicy,
 ) -> std::result::Result<(Vec<u8>, KeyReport), OpenError> {
     if role == Role::SealAes256Gcm {
-        return Err(OpenError::Input(
-            "an AES key is made with create_sealer_generation",
-        ));
+        return Err(OpenError::Input("an AES key is made with create_sealer"));
     }
     create_key(keystore, alias, role, access, strongbox, validation, policy)
 }
@@ -459,12 +457,12 @@ pub fn create(
 /// Keystore is touched. The Keystore keeps no application data with an AES
 /// key, so **the caller must store the generation** (in the app's own
 /// storage, with whatever else it keeps for the key) and pass it to
-/// [`AndroidSealer::open_generation`]. Replacing a key under an existing
+/// [`AndroidSealer::open`]. Replacing a key under an existing
 /// alias through this function gives the replacement a new generation, so a
 /// value sealed under the old key is refused before the Keystore is asked,
 /// and so before any prompt; a key replaced any other way, or a lost record,
 /// is not covered (see [`Generation`]).
-pub fn create_sealer_generation(
+pub fn create_sealer(
     keystore: &Keystore,
     alias: &str,
     access: &AccessPolicy,
@@ -1134,7 +1132,7 @@ pub struct AndroidSealer {
 }
 
 impl AndroidSealer {
-    /// Open the AES key under `alias`, made by [`create_sealer_generation`],
+    /// Open the AES key under `alias`, made by [`create_sealer`],
     /// as generation `generation`: the one that call returned and the caller
     /// stored. The declaration and policy rules are [`AndroidSigner::open`]'s.
     ///
@@ -1142,7 +1140,10 @@ impl AndroidSealer {
     /// sealer's key reference names it, so a value sealed under another key
     /// or generation is refused before the Keystore is asked, and so before
     /// any prompt.
-    pub fn open_generation(
+    ///
+    /// This is the constructor; `sealer.open(aad, sealed, out)` is
+    /// [`SymmetricSealer::open`], which a path call cannot reach unqualified.
+    pub fn open(
         keystore: &Keystore,
         alias: &str,
         generation: Generation,

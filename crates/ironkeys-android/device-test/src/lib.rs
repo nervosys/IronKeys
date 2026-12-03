@@ -509,7 +509,7 @@ fn open_sealer_as(
     alias: &str,
     generation: Generation,
 ) -> Result<AndroidSealer, String> {
-    AndroidSealer::open_generation(
+    AndroidSealer::open(
         ks,
         alias,
         generation,
@@ -524,7 +524,7 @@ fn open_sealer(ks: &Keystore, alias: &str) -> Result<AndroidSealer, String> {
 }
 
 fn aes_sealer(ks: &Keystore) -> R {
-    let (report, generation) = android::create_sealer_generation(
+    let (report, generation) = android::create_sealer(
         ks,
         SEAL,
         &NONE,
@@ -532,7 +532,7 @@ fn aes_sealer(ks: &Keystore) -> R {
         KeystoreValidation::NONE,
         CustodyPolicy::Any,
     )
-    .map_err(e("create_sealer_generation"))?;
+    .map_err(e("create_sealer"))?;
     remember(SEAL, generation);
     ensure(report.unexportable, "the AES key is exportable")?;
     ensure(
@@ -632,7 +632,7 @@ fn sealer_policy(ks: &Keystore) -> R {
         trusted_environment: both,
     };
     let generation = recall(SEAL)?;
-    let declared = AndroidSealer::open_generation(
+    let declared = AndroidSealer::open(
         ks,
         SEAL,
         generation,
@@ -648,7 +648,7 @@ fn sealer_policy(ks: &Keystore) -> R {
         "a declaration followed an AES key to a level it was not made for",
     )?;
     if report.provider.kind == ProviderKind::AndroidKeystoreSoftware {
-        let made = android::create_sealer_generation(
+        let made = android::create_sealer(
             ks,
             SEAL_HW,
             &NONE,
@@ -666,7 +666,7 @@ fn sealer_policy(ks: &Keystore) -> R {
         )?;
         ensure(
             matches!(
-                AndroidSealer::open_generation(
+                AndroidSealer::open(
                     ks,
                     SEAL,
                     generation,
@@ -919,7 +919,7 @@ fn auth_create(ks: &Keystore) -> R {
     )
     .map_err(e("create signer under user_presence"))?;
     notes.push(per_use_report(AUTH_SIGN, &r)?);
-    let (r, generation) = android::create_sealer_generation(
+    let (r, generation) = android::create_sealer(
         ks,
         AUTH_SEAL,
         &preset,

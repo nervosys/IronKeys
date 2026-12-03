@@ -78,7 +78,7 @@ pub const GENERATION_LEN: usize = 16;
 /// key was configured with). The generation is therefore **not** bound to
 /// the key. It is a record the application keeps next to the key, and it
 /// closes exactly this failure: the key is replaced through
-/// `android::create_sealer_generation` (which draws a new generation), the
+/// `android::create_sealer` (which draws a new generation), the
 /// application stores the new generation, and an older value arrives.
 /// It does **not** close a key replaced outside this crate (the
 /// application, or another library, calling the Keystore directly under the
