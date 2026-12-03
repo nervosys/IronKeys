@@ -11,6 +11,7 @@
   `ic-ontology`. No cryptography is added.
 - `docs/DESIGN.md`: post-quantum inventory section, with IronWall and
   IronFortress listed as consumers of the stack.
+- `SECURITY.md`: the 2026-11-30 lattice result and CIRG's assessment, pinned.
 
 ## ironkeys-tpm2 and ironkeys-kms 0.2.1 — 2026-10-18
 
