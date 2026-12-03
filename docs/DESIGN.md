@@ -299,6 +299,64 @@ changes.
 IronWall and IronFortress consume the IronSecurity stack. They are not
 members of it.
 
+### Sources
+
+The advisories and research this section maps or describes. IronKeys quotes
+only the verified texts; the rest is described. Mapping a source here is not a
+claim that IronKeys, or a deployment, meets it.
+
+1. NSA, press release, 2026-12-02: "NSA Advises Immediate Transition to
+   Post-Quantum Cryptography to Protect National Security Systems".
+   <https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/>
+2. ONCD, NSA and CISA, joint statement (NSA-hosted), 2026-12-02: "Joint
+   Statement from ONCD, NSA, and CISA on Recent Advances in Cryptographic and
+   Cybersecurity Capabilities".
+   <https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662453/joint-statement-from-oncd-nsa-and-cisa-on-recent-advances-in-cryptographic-and/>
+3. ONCD, NSA and CISA, the same joint statement (CISA-hosted), 2026-12-02:
+   "Joint Statement on Recent Advances in Cryptographic and Cybersecurity
+   Capabilities", subtitled "Importance of Coordination Across Industries to
+   Protect our Digital Infrastructure and the American People". It cites
+   Executive Order 14412, "Securing the Nation Against Advanced Cryptographic
+   Attacks".
+   <https://www.cisa.gov/news-events/news/joint-statement-recent-advances-cryptographic-and-cybersecurity-capabilities>
+4. NSA, Cybersecurity Advisory PP-26-4956, December 2026, Ver 1.0:
+   "Immediate Actions to Push Toward Post-Quantum". PDF SHA-256
+   `5a77407358a0a585ac3821895e3aeba12503cc3f55a0ee152f4c0d1ebbce786a`; mapped
+   action by action above.
+   <https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF>
+5. CISA, alert, 2026-11-30: "Defending Against Malicious Use of Agentic
+   Offensive Frameworks". Operational; see "Operational controls" above.
+   <https://www.cisa.gov/news-events/alerts/2026/11/30/defending-against-malicious-use-agentic-offensive-frameworks>
+6. CISA, the U.S. Army and federal partners, 2026-12-02: "Defense Critical
+   Infrastructure Community Coordination Guide". It describes coordination
+   between military installations and the utilities, commercial partners and
+   local governments that supply them, and says nothing about cryptography.
+   It is organisational and the operator's; IronKeys can at most supply
+   inputs to it, such as its key inventory.
+   <https://www.cisa.gov/resources-tools/resources/defense-critical-infrastructure-community-coordination-guide>
+7. Anthropic, `formal-math` repository, `lattices/` (README and four papers),
+   pinned at commit `487d559`; see `SECURITY.md`. Its README: "The results
+   are asymptotic, and the algorithms are not practical for the parameter
+   sets of ML-KEM and ML-DSA." The papers:
+   [README](https://github.com/anthropics/formal-math/blob/487d55985d80f85f6b749248c513ec43eae38336/lattices/README.md).
+   1. "Galactic quasi-polynomial quantum algorithms for integral and module
+      lattices"
+      ([PDF](https://github.com/anthropics/formal-math/blob/487d55985d80f85f6b749248c513ec43eae38336/lattices/papers/01-quasi-polynomial-quantum-algorithms.pdf)).
+   2. "Approximate search SVP reduces to SIS and SIVP and, quantumly, to LWE
+      and GapSVP"
+      ([PDF](https://github.com/anthropics/formal-math/blob/487d55985d80f85f6b749248c513ec43eae38336/lattices/papers/02-search-svp-to-sis-and-lwe.pdf)).
+   3. "A converse of the dual attack, and a quantum equivalence of SIVP and
+      LWE at small noise rates"
+      ([PDF](https://github.com/anthropics/formal-math/blob/487d55985d80f85f6b749248c513ec43eae38336/lattices/papers/03-converse-of-the-dual-attack.pdf)).
+   4. "Public-key encryption from GapSVP within Õ(n), classically: an
+      adaptive reduction to decision LWE in dimension kn with exponential
+      modulus"
+      ([PDF](https://github.com/anthropics/formal-math/blob/487d55985d80f85f6b749248c513ec43eae38336/lattices/papers/04-pke-from-gapsvp-classical.pdf)).
+8. Cryptography Incident Review Group, 2026-11-30: "Initial Assessment of
+   Anthropic's Findings on Lattice Cryptography".
+   <https://cirg.org/statements/1/>
+   ([archived](https://web.archive.org/web/20261130231515/https://cirg.org/statements/1/))
+
 ## What stays in IronPrivacyGuard
 
 - `PublicKey`, fingerprints and the key-reference file formats
