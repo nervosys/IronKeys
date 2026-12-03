@@ -20,7 +20,10 @@
 # the device with the PIN, checks that the unlock authorized nothing, and
 # clears the PIN. The success path needs a real BiometricPrompt over the
 # operation's CryptoObject, which app_process cannot show, so it is not run
-# here. Use it only on a test emulator.
+# here. Use it only on a test emulator. On a user build (seen on Android 16)
+# the key creation fails under app_process, which runs as the shell user and
+# cannot reach the Gatekeeper service ("Gatekeeper service not available");
+# these phases then need the test packaged as an installed app.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,10 +36,12 @@ ndk="$(ls -d "$sdk"/ndk/* | sort -V | tail -1)"
 host="$(ls "$ndk/toolchains/llvm/prebuilt" | head -1)"
 clang_target="${target/armv7-linux-androideabi/armv7a-linux-androideabi}"
 linker="$ndk/toolchains/llvm/prebuilt/$host/bin/${clang_target}${api}-clang"
-[ -e "$linker" ] || linker="$linker.cmd"
+# On Windows the NDK ships both an extensionless shell script, which Windows
+# cannot execute, and a .cmd wrapper: prefer the wrapper when it exists.
+[ -e "$linker.cmd" ] && linker="$linker.cmd"
 build_tools="$(ls -d "$sdk"/build-tools/* | sort -V | tail -1)"
 d8="$build_tools/d8"
-[ -e "$d8" ] || d8="$d8.bat"
+[ -e "$d8.bat" ] && d8="$d8.bat"
 upper="$(echo "$target" | tr 'a-z-' 'A-Z_')"
 export "CARGO_TARGET_${upper}_LINKER=$linker"
 
@@ -53,37 +58,43 @@ else
     "$d8" --release --min-api 30 --output "$work" "$work/classes/IkDeviceTest.class"
 fi
 
+# Git Bash rewrites arguments that look like POSIX paths, which would turn
+# the device paths below into Windows ones: pass adb's arguments through
+# untouched, and give it local files as native paths.
+adb_() { MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$adb" "$@"; }
+native() { if command -v cygpath >/dev/null; then cygpath -w "$1"; else echo "$1"; fi; }
+
 dir=/data/local/tmp/ironkeys
-"$adb" shell mkdir -p "$dir"
-"$adb" push "$lib" "$dir/libironkeys_device_test.so" >/dev/null
-"$adb" push "$work/classes.dex" "$dir/classes.dex" >/dev/null
+adb_ shell mkdir -p "$dir"
+adb_ push "$(native "$lib")" "$dir/libironkeys_device_test.so" >/dev/null
+adb_ push "$(native "$work/classes.dex")" "$dir/classes.dex" >/dev/null
 
 run() {
-    "$adb" shell "CLASSPATH=$dir/classes.dex app_process / IkDeviceTest $dir/libironkeys_device_test.so $1"
+    adb_ shell "CLASSPATH=$dir/classes.dex app_process / IkDeviceTest $dir/libironkeys_device_test.so $1"
 }
 
-echo "device: $("$adb" shell getprop ro.product.model) / Android $("$adb" shell getprop ro.build.version.release) / SDK $("$adb" shell getprop ro.build.version.sdk) / $("$adb" shell getprop ro.build.fingerprint)"
+echo "device: $(adb_ shell getprop ro.product.model) / Android $(adb_ shell getprop ro.build.version.release) / SDK $(adb_ shell getprop ro.build.version.sdk) / $(adb_ shell getprop ro.build.fingerprint)"
 status=0
 run all || status=1
 
 if [ "${IRONKEYS_TEST_ANDROID_AUTH:-0}" = 1 ]; then
-    "$adb" shell locksettings set-pin 1234 >/dev/null
+    adb_ shell locksettings set-pin 1234 >/dev/null
     run auth-create || status=1
     # Lock, wake and unlock with the PIN: the unlock is a device-credential
     # authentication, which a per-use key must not accept.
-    "$adb" shell input keyevent KEYCODE_SLEEP
+    adb_ shell input keyevent KEYCODE_SLEEP
     sleep 2
-    "$adb" shell input keyevent KEYCODE_WAKEUP
+    adb_ shell input keyevent KEYCODE_WAKEUP
     sleep 1
-    "$adb" shell input keyevent KEYCODE_MENU
+    adb_ shell input keyevent KEYCODE_MENU
     sleep 1
-    "$adb" shell input text 1234
-    "$adb" shell input keyevent KEYCODE_ENTER
+    adb_ shell input text 1234
+    adb_ shell input keyevent KEYCODE_ENTER
     sleep 2
     run auth-use || status=1
     run auth-cleanup || status=1
-    "$adb" shell locksettings clear --old 1234 >/dev/null
+    adb_ shell locksettings clear --old 1234 >/dev/null
 fi
 
-"$adb" shell rm -rf "$dir"
+adb_ shell rm -rf "$dir"
 exit $status

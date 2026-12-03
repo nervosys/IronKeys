@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Android, found by the first run of the device test on an emulator
+  (Android 16, SDK_INT_FULL 3600000, software Keystore):
+  - `key_info` failed for a native Ed25519 key: the Keystore registers no
+    `KeyFactory` for "EdDSA", its algorithm name. It now falls back to the
+    "EC" factory, whose `KeyInfo` lookup does not depend on the algorithm.
+  - A small-order X25519 peer is refused with `InvalidParameter` before the
+    Keystore is asked, as `KeyAgreement::agree` requires. The Keystore threw
+    for such a peer, which surfaced as `ProviderRefused`.
+  - The device test installs the AndroidKeyStore JCA provider itself, as
+    `app_process` does not, and now asserts the low-order refusal instead
+    of printing it. `scripts/test-android-emulator.sh` runs under Git Bash
+    on Windows: it uses the NDK's `.cmd` linker wrapper and keeps Git Bash
+    from rewriting device paths.
+  - The authentication phases (`IRONKEYS_TEST_ANDROID_AUTH=1`) cannot run
+    from `app_process`: creating an auth-bound key needs the Gatekeeper
+    service, which the shell user cannot reach. They need an installed app.
 - `ironkeys-kms`: the TLS handshake to AWS follows the stack's default,
   CNSA first (owner decisions D5 and D5a of 2026-12-03):
   - groups SecP384r1MLKEM1024, X25519MLKEM768, then classical P-384, X25519

@@ -1225,12 +1225,30 @@ impl Env<'_> {
                 "SecretKeyFactory.getKeySpec",
             )?
         } else {
-            let factory = self.call_static_object(
+            const GET_INSTANCE: &CStr =
+                c"(Ljava/lang/String;Ljava/lang/String;)Ljava/security/KeyFactory;";
+            let factory = match self.call_static_object(
                 c"java/security/KeyFactory",
                 c"getInstance",
-                c"(Ljava/lang/String;Ljava/lang/String;)Ljava/security/KeyFactory;",
+                GET_INSTANCE,
                 &[obj(algorithm), obj(provider)],
-            )?;
+            ) {
+                Ok(factory) => factory,
+                // The Keystore registers no KeyFactory for "EdDSA", the
+                // algorithm name of an Ed25519 key (seen on Android 16).
+                // Its KeyInfo lookup does not depend on the factory's
+                // algorithm, so ask the "EC" one.
+                Err(e) if e.java_class() == Some("java.security.NoSuchAlgorithmException") => {
+                    let ec = self.cstring(c"EC")?;
+                    self.call_static_object(
+                        c"java/security/KeyFactory",
+                        c"getInstance",
+                        GET_INSTANCE,
+                        &[obj(ec), obj(provider)],
+                    )?
+                }
+                Err(e) => return Err(e),
+            };
             self.call_object_non_null(
                 factory,
                 c"java/security/KeyFactory",

@@ -449,12 +449,18 @@ fn native_curve25519(ks: &Keystore) -> R {
         ours == theirs,
         "native X25519 secret differs from the peer's",
     )?;
-    let low = key.agree(&[0u8; 32], &mut ours);
+    // KeyAgreement::agree: a low-order X25519 peer is InvalidParameter,
+    // refused before the Keystore is asked.
+    let low = key.agree(&[0u8; 32], &mut ours).map_err(|e| e.kind());
+    if low != Err(ErrorKind::InvalidParameter) {
+        return Err(format!(
+            "all-zero X25519 peer gave {low:?}, not InvalidParameter"
+        ));
+    }
     Ok(format!(
-        "Ed25519 security level {}, X25519 security level {}; Ed25519 verified by ic-ec; X25519 matches the peer; all-zero peer gives {:?}",
+        "Ed25519 security level {}, X25519 security level {}; Ed25519 verified by ic-ec; X25519 matches the peer; all-zero peer refused with InvalidParameter",
         report.security_level.id(),
         xreport.security_level.id(),
-        low.map_err(|e| e.kind())
     ))
 }
 

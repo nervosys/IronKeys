@@ -21,7 +21,29 @@ public final class IkDeviceTest {
         }
     }
 
+    // An app process gets the "AndroidKeyStore" JCA provider installed during
+    // startup; app_process does not, so install it the same way here
+    // (android.security.keystore2 from Android 12, android.security.keystore
+    // before it). Without it every KeyStore.getInstance("AndroidKeyStore")
+    // fails with "AndroidKeyStore not found".
+    private static void installKeystoreProvider() {
+        String[] classes = {
+            "android.security.keystore2.AndroidKeyStoreProvider",
+            "android.security.keystore.AndroidKeyStoreProvider",
+        };
+        for (String name : classes) {
+            try {
+                Class.forName(name).getMethod("install").invoke(null);
+                return;
+            } catch (Throwable t) {
+                // try the next one
+            }
+        }
+        System.out.println("NOTE AndroidKeyStore provider not installed");
+    }
+
     public static void main(String[] args) {
+        installKeystoreProvider();
         System.load(args[0]);
         String name = args.length > 1 ? args[1] : "all";
         int phase;

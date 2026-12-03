@@ -945,6 +945,7 @@ fn peer_for_java(
                     "peer key is not a 32-byte X25519 key",
                 )
             })?;
+            refuse_small_order_x25519(&key)?;
             Ok((p256::x25519_spki(&key).to_vec(), c"XDH", c"XDH"))
         }
         _ => Err(Error::new(
@@ -952,6 +953,23 @@ fn peer_for_java(
             "unsupported agreement algorithm",
         )),
     }
+}
+
+/// Refuse a small-order X25519 peer with `InvalidParameter` before the
+/// Keystore is asked, as [`KeyAgreement::agree`] requires. The Keystore on
+/// Android 16 throws for such a peer rather than returning the all-zero
+/// result, which would otherwise surface as `ProviderRefused`.
+///
+/// X25519 clamps every scalar to a multiple of the cofactor 8, so its result
+/// with any scalar is all zero exactly when the peer's point (on the curve or
+/// its twist) has small order, and IronCrypto refuses that result with
+/// `InvalidParameter`. The scalar here is a public constant: nothing secret is
+/// computed.
+fn refuse_small_order_x25519(peer: &[u8; 32]) -> Result<()> {
+    use ic_core::traits::KeyAgreement as _;
+    const PROBE: [u8; 32] = [9; 32];
+    let mut result = [0u8; 32];
+    ic_ec::X25519::agree(&PROBE, peer, &mut result)
 }
 
 /// Copy a shared secret out, refusing a wrong length and, for X25519, the
