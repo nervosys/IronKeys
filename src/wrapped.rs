@@ -2,9 +2,20 @@
 //!
 //! The Secure Enclave and StrongBox hold P-256 keys only. An Ed25519 or X25519
 //! identity key therefore lives in software, and this module keeps it at rest
-//! as a 32-byte seed sealed to a P-256 key-agreement key the platform holds
-//! (an Enclave key from `crate::apple`, a Keystore key from
-//! `crate::android`, or any [`KeyAgreement`] over P-256).
+//! as a 32-byte seed sealed to a key the platform holds, in one of two
+//! schemes:
+//!
+//! - **Scheme 1**, to a P-256 key-agreement key ([`WrappedSigner::generate`]):
+//!   an Enclave key from `crate::apple`, or any [`KeyAgreement`] over P-256.
+//!   This is the scheme on Apple platforms, where the system prompts inside
+//!   the agreement itself.
+//! - **Scheme 2**, by a [`SymmetricSealer`] ([`WrappedSigner::generate_sealed`]):
+//!   an AES-256-GCM key in the Android Keystore from `crate::android`. This
+//!   is the scheme on Android. A key that asks on every use needs its
+//!   operation authenticated through a `BiometricPrompt.CryptoObject`; Android
+//!   offers one for a `Cipher` from API 28 but for a `KeyAgreement` only from
+//!   Android 16 QPR2 (36.1), so scheme 1 over a per-use Keystore key would
+//!   leave every earlier supported release with no way to unwrap.
 //!
 //! # Custody
 //!
@@ -17,8 +28,15 @@
 //!
 //! Opening a wrapped key does not unwrap it, so it shows no authentication
 //! prompt. Each [`Signer::sign`] or [`KeyAgreement::agree`] performs one
-//! platform agreement, which may prompt and block: call it off the main
-//! thread.
+//! platform operation (an agreement in scheme 1, an open in scheme 2), which
+//! may prompt and block: call it off the main thread.
+//!
+//! With a per-use Android sealer, each operation is prepared first: the app
+//! takes [`sealed_seed`] of the stored blob, has
+//! `AndroidSealer::prepare_open` prepare an open of exactly that value,
+//! authenticates its `CryptoObject`, and opens the blob with
+//! [`WrappedSigner::open_sealed`] over that prepared open, which serves one
+//! signature or agreement. Generating takes a prepared seal the same way.
 //!
 //! # Blob format, version 1
 //!
@@ -51,8 +69,27 @@
 //! The scheme is composed here from IronCrypto primitives because no released
 //! IronCrypto offers an HPKE receiver over an external key-agreement
 //! operation; see `docs/DESIGN.md`.
+//!
+//! # Blob format, version 1, scheme 2
+//!
+//! 140 bytes, all fixed-length:
+//!
+//! | Offset | Length | Field |
+//! | --- | --- | --- |
+//! | 0 | 4 | magic `IKWS` |
+//! | 4 | 1 | version, `0x01` |
+//! | 5 | 1 | kind, as in scheme 1 |
+//! | 6 | 1 | scheme: `0x02`, sealed by a [`SymmetricSealer`] |
+//! | 7 | 1 | reserved, `0x00` |
+//! | 8 | 32 | SHA-256 of the sealer's [`SymmetricSealer::key_identity`] |
+//! | 40 | 32 | the identity's public key (Ed25519 or X25519, raw) |
+//! | 72 | 68 | the seed, sealed in [`crate::sealer`]'s format (IV chosen by the module) |
+//!
+//! The sealer's associated data is the 72-byte header, then the caller's
+//! context as a 32-bit big-endian length and its bytes, as in scheme 1.
 
 use crate::p256;
+use crate::sealer::{self, SealAlgorithm, SymmetricSealer};
 use crate::{
     AgreementAlgorithm, Custody, CustodyPolicy, Error, ErrorKind, KeyAgreement, Provider,
     ProviderKind, Result, SignatureAlgorithm, Signer,
@@ -71,13 +108,17 @@ pub const PROVIDER: Provider = Provider::new(ProviderKind::Software);
 pub const MAGIC: [u8; 4] = *b"IKWS";
 /// The blob format version this code writes and reads.
 pub const VERSION: u8 = 1;
-/// The length of a version-1 blob.
+/// The length of a version-1 blob in scheme 1 (P-256 agreement).
 pub const BLOB_LEN: usize = 197;
+/// The length of a version-1 blob in scheme 2 (symmetric sealer).
+pub const SEALED_BLOB_LEN: usize = HEADER_LEN + SEALED_SEED_LEN;
 /// The longest caller context accepted.
 pub const MAX_CONTEXT: usize = 1024;
 
-const SCHEME: u8 = 1;
+const SCHEME_AGREEMENT: u8 = 1;
+const SCHEME_SEALED: u8 = 2;
 const HEADER_LEN: usize = 72;
+const SEALED_SEED_LEN: usize = sealer::OVERHEAD + 32;
 const LABEL: &[u8] = b"ironkeys-wrapped-seed-v1";
 /// The Sealer's fixed nonce field. Each blob has its own key, so its single
 /// nonce never repeats under that key.
@@ -133,12 +174,71 @@ fn wrapping_identity(wrapping: &dyn KeyAgreement) -> Result<([u8; 65], [u8; 32])
     Ok((point, id))
 }
 
-fn header(kind: IdentityKind, wrap_id: &[u8; 32], public: &[u8; 32]) -> [u8; HEADER_LEN] {
+/// The SHA-256 of a sealer's key identity, after checking its algorithm.
+fn sealer_identity(sealer: &dyn SymmetricSealer) -> Result<[u8; 32]> {
+    if sealer.algorithm() != SealAlgorithm::Aes256Gcm {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "identity seeds are sealed only with AES-256-GCM",
+        ));
+    }
+    let digest = ic_hash::Sha256::digest(sealer.key_identity())?;
+    let mut id = [0u8; 32];
+    id.copy_from_slice(digest.as_ref());
+    Ok(id)
+}
+
+/// What a blob is wrapped by.
+#[derive(Clone)]
+enum Wrapper {
+    /// Scheme 1: a P-256 key-agreement key.
+    Agreement(Arc<dyn KeyAgreement>),
+    /// Scheme 2: a symmetric sealer.
+    Sealer(Arc<dyn SymmetricSealer>),
+}
+
+impl Wrapper {
+    fn scheme(&self) -> u8 {
+        match self {
+            Self::Agreement(_) => SCHEME_AGREEMENT,
+            Self::Sealer(_) => SCHEME_SEALED,
+        }
+    }
+
+    fn blob_len(&self) -> usize {
+        match self {
+            Self::Agreement(_) => BLOB_LEN,
+            Self::Sealer(_) => SEALED_BLOB_LEN,
+        }
+    }
+
+    /// The 32 bytes the header names the wrapping key by.
+    fn identity(&self) -> Result<[u8; 32]> {
+        match self {
+            Self::Agreement(k) => wrapping_identity(k.as_ref()).map(|(_, id)| id),
+            Self::Sealer(s) => sealer_identity(s.as_ref()),
+        }
+    }
+
+    fn custody(&self) -> Custody {
+        match self {
+            Self::Agreement(k) => k.custody(),
+            Self::Sealer(s) => s.custody(),
+        }
+    }
+}
+
+fn header(
+    kind: IdentityKind,
+    scheme: u8,
+    wrap_id: &[u8; 32],
+    public: &[u8; 32],
+) -> [u8; HEADER_LEN] {
     let mut h = [0u8; HEADER_LEN];
     h[..4].copy_from_slice(&MAGIC);
     h[4] = VERSION;
     h[5] = kind.byte();
-    h[6] = SCHEME;
+    h[6] = scheme;
     h[7] = 0;
     h[8..40].copy_from_slice(wrap_id);
     h[40..72].copy_from_slice(public);
@@ -197,7 +297,7 @@ fn ephemeral(rng: &mut dyn RandomSource) -> Result<(Zeroizing<[u8; 32]>, [u8; 65
     ))
 }
 
-/// Seal `seed` to `wrapping`, returning a version-1 blob.
+/// Seal `seed` to `wrapping`, returning a version-1, scheme-1 blob.
 fn seal(
     wrapping: &dyn KeyAgreement,
     kind: IdentityKind,
@@ -207,7 +307,7 @@ fn seal(
 ) -> Result<[u8; BLOB_LEN]> {
     let (point, wrap_id) = wrapping_identity(wrapping)?;
     let public = kind.public_of(seed)?;
-    let h = header(kind, &wrap_id, &public);
+    let h = header(kind, SCHEME_AGREEMENT, &wrap_id, &public);
     let aad = aad(&h, context)?;
     let (eph_private, eph_public) = ephemeral(rng)?;
     let mut shared = Zeroizing::new([0u8; 32]);
@@ -225,18 +325,56 @@ fn seal(
     Ok(blob)
 }
 
+/// Seal `seed` with `sealer`, returning a version-1, scheme-2 blob. The
+/// sealer chooses the IV.
+fn seal_sealed(
+    sealer: &dyn SymmetricSealer,
+    kind: IdentityKind,
+    context: &[u8],
+    seed: &[u8; 32],
+) -> Result<Vec<u8>> {
+    let wrap_id = sealer_identity(sealer)?;
+    let public = kind.public_of(seed)?;
+    let h = header(kind, SCHEME_SEALED, &wrap_id, &public);
+    let aad = aad(&h, context)?;
+    let sealed = sealer.seal(&aad, seed)?;
+    if sealed.len() != SEALED_SEED_LEN || sealer::parse(SealAlgorithm::Aes256Gcm, &sealed).is_err()
+    {
+        return Err(Error::new(
+            ErrorKind::ProviderRefused,
+            "the sealer returned a value not in the sealed format",
+        ));
+    }
+    let mut blob = Vec::with_capacity(SEALED_BLOB_LEN);
+    blob.extend_from_slice(&h);
+    blob.extend_from_slice(&sealed);
+    Ok(blob)
+}
+
+/// The sealed seed inside a scheme-2 blob: what the app passes to
+/// `AndroidSealer::prepare_open` before opening the blob over the prepared
+/// open. Public data. A blob that is not version 1, scheme 2 is refused with
+/// `InvalidParameter`.
+pub fn sealed_seed(blob: &[u8]) -> Result<&[u8]> {
+    if blob.len() != SEALED_BLOB_LEN
+        || blob[..4] != MAGIC
+        || blob[4] != VERSION
+        || blob[6] != SCHEME_SEALED
+    {
+        return Err(malformed("not a version-1, scheme-2 wrapped identity blob"));
+    }
+    Ok(&blob[HEADER_LEN..])
+}
+
 /// A parsed blob, not yet unwrapped.
 struct Parsed {
-    blob: [u8; BLOB_LEN],
+    blob: Vec<u8>,
     kind: IdentityKind,
     public: [u8; 32],
 }
 
-fn parse(blob: &[u8], kind: IdentityKind, wrapping: &dyn KeyAgreement) -> Result<Parsed> {
-    let blob: [u8; BLOB_LEN] = blob
-        .try_into()
-        .map_err(|_| malformed("a wrapped identity blob is 197 bytes"))?;
-    if blob[..4] != MAGIC {
+fn parse(blob: &[u8], kind: IdentityKind, wrapping: &Wrapper) -> Result<Parsed> {
+    if blob.len() < HEADER_LEN || blob[..4] != MAGIC {
         return Err(malformed("not a wrapped identity blob"));
     }
     if blob[4] != VERSION {
@@ -248,13 +386,28 @@ fn parse(blob: &[u8], kind: IdentityKind, wrapping: &dyn KeyAgreement) -> Result
     if blob[5] != kind.byte() {
         return Err(malformed("the blob holds another kind of identity key"));
     }
-    if blob[6] != SCHEME || blob[7] != 0 {
+    if blob[7] != 0 || !matches!(blob[6], SCHEME_AGREEMENT | SCHEME_SEALED) {
         return Err(Error::new(
             ErrorKind::Unsupported,
             "unknown wrapping scheme in the blob",
         ));
     }
-    let (_, wrap_id) = wrapping_identity(wrapping)?;
+    if blob[6] != wrapping.scheme() {
+        return Err(malformed(
+            "the blob was wrapped by another kind of key (scheme 1 is a P-256 agreement key, scheme 2 a sealer)",
+        ));
+    }
+    if blob.len() != wrapping.blob_len() {
+        return Err(malformed(
+            "a wrapped identity blob is 197 bytes in scheme 1 and 140 in scheme 2",
+        ));
+    }
+    if wrapping.scheme() == SCHEME_SEALED
+        && sealer::parse(SealAlgorithm::Aes256Gcm, &blob[HEADER_LEN..]).is_err()
+    {
+        return Err(malformed("the sealed seed is not in the sealed format"));
+    }
+    let wrap_id = wrapping.identity()?;
     // Public data; compared before any platform operation so that a blob for
     // another key does not trigger an authentication prompt.
     if blob[8..40] != wrap_id {
@@ -262,42 +415,27 @@ fn parse(blob: &[u8], kind: IdentityKind, wrapping: &dyn KeyAgreement) -> Result
     }
     let mut public = [0u8; 32];
     public.copy_from_slice(&blob[40..72]);
-    Ok(Parsed { blob, kind, public })
+    Ok(Parsed {
+        blob: blob.to_vec(),
+        kind,
+        public,
+    })
 }
 
 /// Unwrap the seed into `seed`. On any failure `seed` holds no plaintext.
 fn unwrap_into(
-    wrapping: &dyn KeyAgreement,
+    wrapping: &Wrapper,
     parsed: &Parsed,
     context: &[u8],
     seed: &mut [u8; 32],
 ) -> Result<()> {
     let b = &parsed.blob;
-    let (point, _) = wrapping_identity(wrapping)?;
     let mut h = [0u8; HEADER_LEN];
-    h.copy_from_slice(&b[..72]);
+    h.copy_from_slice(&b[..HEADER_LEN]);
     let aad = aad(&h, context)?;
-    let mut eph = [0u8; 65];
-    eph.copy_from_slice(&b[72..137]);
-    // A stored point is checked before it reaches the platform.
-    p256::point(&eph)?;
-    let mut shared = Zeroizing::new([0u8; 48]);
-    let n = wrapping.agree(&eph, shared.get_mut())?;
-    if n != 32 {
-        return Err(Error::new(
-            ErrorKind::ProviderRefused,
-            "the wrapping key returned a shared secret of the wrong length",
-        ));
-    }
-    let key = derive(&shared[..32], &h, &eph, &point)?;
-    let mut opener = Opener::<Aes256Gcm>::new(key.get(), FIXED)?;
-    seed.copy_from_slice(&b[149..181]);
-    if opener.open(&b[137..149], &aad, seed, &b[181..]).is_err() {
-        seed.zeroize();
-        return Err(Error::new(
-            ErrorKind::AuthenticationFailed,
-            "the wrapped identity does not open: wrong context, wrong key, or a modified blob",
-        ));
+    match wrapping {
+        Wrapper::Agreement(k) => unwrap_agreement(k.as_ref(), b, &h, &aad, seed)?,
+        Wrapper::Sealer(s) => unwrap_sealed(s.as_ref(), b, &aad, seed)?,
     }
     // The header's public key is authenticated; a seed that does not match
     // it would mean a fault, and is refused.
@@ -313,9 +451,66 @@ fn unwrap_into(
     }
 }
 
+/// Scheme 2: open the sealed seed with the sealer.
+fn unwrap_sealed(
+    sealer: &dyn SymmetricSealer,
+    b: &[u8],
+    aad: &[u8],
+    seed: &mut [u8; 32],
+) -> Result<()> {
+    match sealer.open(aad, &b[HEADER_LEN..], seed) {
+        Ok(32) => Ok(()),
+        Ok(_) => {
+            seed.zeroize();
+            Err(Error::new(
+                ErrorKind::ProviderRefused,
+                "the sealer returned a seed of the wrong length",
+            ))
+        }
+        Err(e) => {
+            seed.zeroize();
+            Err(e)
+        }
+    }
+}
+
+/// Scheme 1: agree with the stored ephemeral key and open the seed.
+fn unwrap_agreement(
+    wrapping: &dyn KeyAgreement,
+    b: &[u8],
+    h: &[u8; HEADER_LEN],
+    aad: &[u8],
+    seed: &mut [u8; 32],
+) -> Result<()> {
+    let (point, _) = wrapping_identity(wrapping)?;
+    let mut eph = [0u8; 65];
+    eph.copy_from_slice(&b[72..137]);
+    // A stored point is checked before it reaches the platform.
+    p256::point(&eph)?;
+    let mut shared = Zeroizing::new([0u8; 48]);
+    let n = wrapping.agree(&eph, shared.get_mut())?;
+    if n != 32 {
+        return Err(Error::new(
+            ErrorKind::ProviderRefused,
+            "the wrapping key returned a shared secret of the wrong length",
+        ));
+    }
+    let key = derive(&shared[..32], h, &eph, &point)?;
+    let mut opener = Opener::<Aes256Gcm>::new(key.get(), FIXED)?;
+    seed.copy_from_slice(&b[149..181]);
+    if opener.open(&b[137..149], aad, seed, &b[181..]).is_err() {
+        seed.zeroize();
+        return Err(Error::new(
+            ErrorKind::AuthenticationFailed,
+            "the wrapped identity does not open: wrong context, wrong key, or a modified blob",
+        ));
+    }
+    Ok(())
+}
+
 /// The parts both identity kinds share.
 struct Wrapped {
-    wrapping: Arc<dyn KeyAgreement>,
+    wrapping: Wrapper,
     parsed: Parsed,
     context: Vec<u8>,
     spki: [u8; 44],
@@ -323,22 +518,33 @@ struct Wrapped {
 
 impl Wrapped {
     fn generate(
-        wrapping: Arc<dyn KeyAgreement>,
+        wrapping: Wrapper,
         kind: IdentityKind,
         context: &[u8],
         policy: CustodyPolicy,
     ) -> Result<Self> {
         policy.require(&PROVIDER)?;
+        if context.len() > MAX_CONTEXT {
+            return Err(Error::new(
+                ErrorKind::InvalidLength,
+                "the wrapping context is at most 1024 bytes",
+            ));
+        }
         let mut rng = ic_drbg::Rng::from_os()?;
         let mut seed = Zeroizing::new([0u8; 32]);
         rng.fill(seed.get_mut())?;
-        let blob = seal(wrapping.as_ref(), kind, context, seed.get(), &mut rng)?;
+        let blob = match &wrapping {
+            Wrapper::Agreement(k) => {
+                seal(k.as_ref(), kind, context, seed.get(), &mut rng).map(|b| b.to_vec())
+            }
+            Wrapper::Sealer(s) => seal_sealed(s.as_ref(), kind, context, seed.get()),
+        };
         seed.get_mut().zeroize();
-        Self::open(wrapping, kind, &blob, context, policy)
+        Self::open(wrapping, kind, &blob?, context, policy)
     }
 
     fn open(
-        wrapping: Arc<dyn KeyAgreement>,
+        wrapping: Wrapper,
         kind: IdentityKind,
         blob: &[u8],
         context: &[u8],
@@ -351,7 +557,7 @@ impl Wrapped {
                 "the wrapping context is at most 1024 bytes",
             ));
         }
-        let parsed = parse(blob, kind, wrapping.as_ref())?;
+        let parsed = parse(blob, kind, &wrapping)?;
         let spki = match kind {
             IdentityKind::Ed25519 => p256::ed25519_spki(&parsed.public),
             IdentityKind::X25519 => p256::x25519_spki(&parsed.public),
@@ -372,12 +578,7 @@ impl Wrapped {
         buf: &mut Zeroizing<[u8; 32]>,
         f: impl FnOnce(&[u8; 32]) -> Result<R>,
     ) -> Result<R> {
-        let result = match unwrap_into(
-            self.wrapping.as_ref(),
-            &self.parsed,
-            &self.context,
-            buf.get_mut(),
-        ) {
+        let result = match unwrap_into(&self.wrapping, &self.parsed, &self.context, buf.get_mut()) {
             Ok(()) => f(buf.get()),
             Err(e) => Err(e),
         };
@@ -404,7 +605,50 @@ impl WrappedSigner {
         context: &[u8],
         policy: CustodyPolicy,
     ) -> Result<Self> {
-        Wrapped::generate(wrapping, IdentityKind::Ed25519, context, policy).map(Self)
+        Wrapped::generate(
+            Wrapper::Agreement(wrapping),
+            IdentityKind::Ed25519,
+            context,
+            policy,
+        )
+        .map(Self)
+    }
+
+    /// Generate an Ed25519 seed and seal it with `sealer` (scheme 2): the
+    /// Android way, with an `AndroidSealer`, or for a per-use key the
+    /// `PreparedSeal` the app authenticated. The policy rules are
+    /// [`generate`](Self::generate)'s.
+    pub fn generate_sealed(
+        sealer: Arc<dyn SymmetricSealer>,
+        context: &[u8],
+        policy: CustodyPolicy,
+    ) -> Result<Self> {
+        Wrapped::generate(
+            Wrapper::Sealer(sealer),
+            IdentityKind::Ed25519,
+            context,
+            policy,
+        )
+        .map(Self)
+    }
+
+    /// Open a stored scheme-2 blob with `sealer`; see [`open`](Self::open).
+    /// For a per-use key, `sealer` is a `PreparedOpen` of
+    /// [`sealed_seed`]`(blob)`, good for one signature.
+    pub fn open_sealed(
+        sealer: Arc<dyn SymmetricSealer>,
+        blob: &[u8],
+        context: &[u8],
+        policy: CustodyPolicy,
+    ) -> Result<Self> {
+        Wrapped::open(
+            Wrapper::Sealer(sealer),
+            IdentityKind::Ed25519,
+            blob,
+            context,
+            policy,
+        )
+        .map(Self)
     }
 
     /// Open a stored blob. Nothing is unwrapped until the first signature,
@@ -416,7 +660,14 @@ impl WrappedSigner {
         context: &[u8],
         policy: CustodyPolicy,
     ) -> Result<Self> {
-        Wrapped::open(wrapping, IdentityKind::Ed25519, blob, context, policy).map(Self)
+        Wrapped::open(
+            Wrapper::Agreement(wrapping),
+            IdentityKind::Ed25519,
+            blob,
+            context,
+            policy,
+        )
+        .map(Self)
     }
 
     /// The blob to store: public and safe to keep in app storage, opened
@@ -489,7 +740,47 @@ impl WrappedAgreement {
         context: &[u8],
         policy: CustodyPolicy,
     ) -> Result<Self> {
-        Wrapped::generate(wrapping, IdentityKind::X25519, context, policy).map(Self)
+        Wrapped::generate(
+            Wrapper::Agreement(wrapping),
+            IdentityKind::X25519,
+            context,
+            policy,
+        )
+        .map(Self)
+    }
+
+    /// Generate an X25519 private key sealed with `sealer` (scheme 2); see
+    /// [`WrappedSigner::generate_sealed`].
+    pub fn generate_sealed(
+        sealer: Arc<dyn SymmetricSealer>,
+        context: &[u8],
+        policy: CustodyPolicy,
+    ) -> Result<Self> {
+        Wrapped::generate(
+            Wrapper::Sealer(sealer),
+            IdentityKind::X25519,
+            context,
+            policy,
+        )
+        .map(Self)
+    }
+
+    /// Open a stored scheme-2 blob with `sealer`; see
+    /// [`WrappedSigner::open_sealed`].
+    pub fn open_sealed(
+        sealer: Arc<dyn SymmetricSealer>,
+        blob: &[u8],
+        context: &[u8],
+        policy: CustodyPolicy,
+    ) -> Result<Self> {
+        Wrapped::open(
+            Wrapper::Sealer(sealer),
+            IdentityKind::X25519,
+            blob,
+            context,
+            policy,
+        )
+        .map(Self)
     }
 
     /// Open a stored blob; see [`WrappedSigner::open`].
@@ -499,7 +790,14 @@ impl WrappedAgreement {
         context: &[u8],
         policy: CustodyPolicy,
     ) -> Result<Self> {
-        Wrapped::open(wrapping, IdentityKind::X25519, blob, context, policy).map(Self)
+        Wrapped::open(
+            Wrapper::Agreement(wrapping),
+            IdentityKind::X25519,
+            blob,
+            context,
+            policy,
+        )
+        .map(Self)
     }
 
     /// The blob to store.
@@ -559,7 +857,7 @@ impl KeyAgreement for WrappedAgreement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     /// A P-256 key-agreement key in memory, standing in for an Enclave or
     /// Keystore key. It counts its agreements.
@@ -868,6 +1166,237 @@ mod tests {
                 .unwrap()
                 .kind(),
             ErrorKind::InvalidLength
+        );
+    }
+
+    /// A sealer that counts its opens around the test sealer, and can be
+    /// told to misbehave.
+    struct Counting {
+        inner: crate::sealer::testing::TestSealer,
+        opens: AtomicUsize,
+        bad_seal: AtomicBool,
+        short_open: AtomicBool,
+    }
+
+    impl Counting {
+        fn new(identity: &[u8]) -> Arc<Self> {
+            Arc::new(Self {
+                inner: crate::sealer::testing::TestSealer::new(identity),
+                opens: AtomicUsize::new(0),
+                bad_seal: AtomicBool::new(false),
+                short_open: AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl SymmetricSealer for Counting {
+        fn algorithm(&self) -> SealAlgorithm {
+            self.inner.algorithm()
+        }
+        fn custody(&self) -> Custody {
+            Custody::Hardware
+        }
+        fn provider(&self) -> Provider {
+            self.inner.provider()
+        }
+        fn key_identity(&self) -> &[u8] {
+            self.inner.key_identity()
+        }
+        fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+            let mut v = self.inner.seal(aad, plaintext)?;
+            if self.bad_seal.load(Ordering::SeqCst) {
+                v[4] = 9;
+            }
+            Ok(v)
+        }
+        fn open(&self, aad: &[u8], sealed: &[u8], out: &mut [u8]) -> Result<usize> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            let n = self.inner.open(aad, sealed, out)?;
+            Ok(if self.short_open.load(Ordering::SeqCst) {
+                n - 1
+            } else {
+                n
+            })
+        }
+    }
+
+    #[test]
+    fn a_sealed_ed25519_key_signs_and_reopens_from_its_blob() {
+        let sealer = Counting::new(b"ironchat-seed-key");
+        let key =
+            WrappedSigner::generate_sealed(sealer.clone(), CONTEXT, CustodyPolicy::Any).unwrap();
+        assert_eq!(key.blob().len(), SEALED_BLOB_LEN);
+        assert_eq!(SEALED_BLOB_LEN, 140);
+        assert_eq!(key.blob()[6], 2);
+        assert_eq!(key.wrapping_custody(), Custody::Hardware);
+        assert_eq!(key.custody(), Custody::Software);
+        assert_eq!(sealed_seed(key.blob()).unwrap(), &key.blob()[72..]);
+        assert_eq!(sealer.opens.load(Ordering::SeqCst), 0);
+
+        let mut sig = [0u8; 64];
+        key.sign(SignatureAlgorithm::Ed25519, b"hello", &mut rng(), &mut sig)
+            .unwrap();
+        assert_eq!(sealer.opens.load(Ordering::SeqCst), 1);
+        ic_sig::verify_spki(
+            SignatureAlgorithm::Ed25519,
+            key.public_key(),
+            b"hello",
+            &sig,
+        )
+        .unwrap();
+        let again =
+            WrappedSigner::open_sealed(sealer.clone(), key.blob(), CONTEXT, CustodyPolicy::Any)
+                .unwrap();
+        assert_eq!(sealer.opens.load(Ordering::SeqCst), 1);
+        let mut sig2 = [0u8; 64];
+        again
+            .sign(SignatureAlgorithm::Ed25519, b"hello", &mut rng(), &mut sig2)
+            .unwrap();
+        assert_eq!(sig, sig2);
+    }
+
+    #[test]
+    fn a_sealed_x25519_key_agrees_with_its_peer() {
+        let sealer = Counting::new(b"k");
+        let key =
+            WrappedAgreement::generate_sealed(sealer.clone(), CONTEXT, CustodyPolicy::Any).unwrap();
+        let peer_private = [0x27u8; 32];
+        let mut peer_public = [0u8; 32];
+        ic_ec::X25519::public_key(&peer_private, &mut peer_public).unwrap();
+        let mut ours = [0u8; 32];
+        key.agree(&peer_public, &mut ours).unwrap();
+        let mut theirs = [0u8; 32];
+        ic_ec::X25519::agree(&peer_private, key.raw_public_key(), &mut theirs).unwrap();
+        assert_eq!(ours, theirs);
+        let reopened =
+            WrappedAgreement::open_sealed(sealer, key.blob(), CONTEXT, CustodyPolicy::Any).unwrap();
+        assert_eq!(reopened.raw_public_key(), key.raw_public_key());
+    }
+
+    #[test]
+    fn a_sealed_blob_is_bound_to_its_context_its_key_and_every_byte() {
+        let sealer = Counting::new(b"k");
+        let key =
+            WrappedSigner::generate_sealed(sealer.clone(), CONTEXT, CustodyPolicy::Any).unwrap();
+        let mut sig = [0u8; 64];
+        let other =
+            WrappedSigner::open_sealed(sealer.clone(), key.blob(), b"other", CustodyPolicy::Any)
+                .unwrap();
+        assert_eq!(
+            other
+                .sign(SignatureAlgorithm::Ed25519, b"m", &mut rng(), &mut sig)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AuthenticationFailed
+        );
+        assert_eq!(sig, [0u8; 64]);
+        for i in 0..SEALED_BLOB_LEN {
+            let mut blob = key.blob().to_vec();
+            blob[i] ^= 0x01;
+            let refused = match WrappedSigner::open_sealed(
+                sealer.clone(),
+                &blob,
+                CONTEXT,
+                CustodyPolicy::Any,
+            ) {
+                Err(_) => true,
+                Ok(k) => k
+                    .sign(SignatureAlgorithm::Ed25519, b"m", &mut rng(), &mut sig)
+                    .is_err(),
+            };
+            assert!(refused, "a flip at byte {i} was accepted");
+        }
+        // Another key identity: refused before the sealer is asked.
+        let stranger = Counting::new(b"another alias");
+        assert_eq!(
+            WrappedSigner::open_sealed(stranger.clone(), key.blob(), CONTEXT, CustodyPolicy::Any)
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::InvalidParameter
+        );
+        assert_eq!(stranger.opens.load(Ordering::SeqCst), 0);
+        // The same alias over a different key (a deleted and recreated
+        // Keystore entry): opens, never unwraps.
+        let recreated = Counting::new(b"k");
+        let k =
+            WrappedSigner::open_sealed(recreated, key.blob(), CONTEXT, CustodyPolicy::Any).unwrap();
+        assert_eq!(
+            k.sign(SignatureAlgorithm::Ed25519, b"m", &mut rng(), &mut sig)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::AuthenticationFailed
+        );
+    }
+
+    #[test]
+    fn the_two_schemes_do_not_open_each_others_blobs() {
+        let sealer = Counting::new(b"k");
+        let wrapping = SoftP256::new(0x91);
+        let sealed = WrappedSigner::generate_sealed(sealer.clone(), CONTEXT, CustodyPolicy::Any)
+            .unwrap()
+            .blob()
+            .to_vec();
+        let agreed = WrappedSigner::generate(wrapping.clone(), CONTEXT, CustodyPolicy::Any)
+            .unwrap()
+            .blob()
+            .to_vec();
+        assert_eq!(
+            WrappedSigner::open(wrapping.clone(), &sealed, CONTEXT, CustodyPolicy::Any)
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::InvalidParameter
+        );
+        assert_eq!(
+            WrappedSigner::open_sealed(sealer.clone(), &agreed, CONTEXT, CustodyPolicy::Any)
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::InvalidParameter
+        );
+        assert!(sealed_seed(&agreed).is_err());
+        assert_eq!(sealer.opens.load(Ordering::SeqCst), 0);
+        assert_eq!(wrapping.agreements.load(Ordering::SeqCst), 0);
+        // A scheme this version does not know is Unsupported.
+        let mut unknown = sealed.clone();
+        unknown[6] = 3;
+        assert_eq!(
+            WrappedSigner::open_sealed(sealer, &unknown, CONTEXT, CustodyPolicy::Any)
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+    }
+
+    #[test]
+    fn a_misbehaving_sealer_is_refused_and_leaves_no_seed() {
+        let bad = Counting::new(b"k");
+        bad.bad_seal.store(true, Ordering::SeqCst);
+        assert_eq!(
+            WrappedSigner::generate_sealed(bad, CONTEXT, CustodyPolicy::Any)
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::ProviderRefused
+        );
+        let good = Counting::new(b"k");
+        let key =
+            WrappedSigner::generate_sealed(good.clone(), CONTEXT, CustodyPolicy::Any).unwrap();
+        // The same key, now reporting one byte short.
+        good.short_open.store(true, Ordering::SeqCst);
+        let k = key;
+        let mut buf = Zeroizing::new([0u8; 32]);
+        assert_eq!(
+            k.0.with_seed(&mut buf, |_| Ok(())).unwrap_err().kind(),
+            ErrorKind::ProviderRefused
+        );
+        assert_eq!(*buf.get(), [0u8; 32]);
+        // Software-excluding policies refuse sealed keys too.
+        assert!(
+            WrappedSigner::generate_sealed(Counting::new(b"k"), CONTEXT, CustodyPolicy::Hardware)
+                .is_err()
         );
     }
 }

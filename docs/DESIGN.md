@@ -94,7 +94,7 @@ signing.
      with `IRONKEYS_TEST_CNG=1`; CI cannot run it. Not carried over from IPG:
      the PIN-to-authorization derivation, the vendor check against a key
      file, and attestation.
-   - **Apple (compile-only, never run).** `apple::AppleSigner`,
+   - **Apple (unit-tested in CI; no key operation run).** `apple::AppleSigner`,
      `AppleKeyAgreement`, `apple::create` and `apple::delete`, over
      `ironkeys-apple`'s hand-declared Security.framework. P-256 keys,
      generated in the Secure Enclave (`apple-secure-enclave`, hardware) or the
@@ -104,9 +104,11 @@ signing.
      (`kSecKeyAlgorithmECDHKeyExchangeStandard`). The access policy is the
      caller's (`access::AccessPolicy`); the protection class is always
      `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`. A key's role is part of
-     its tag, `ironkeys.p256.<role>.<label>`. Type-checked for
-     `aarch64-apple-ios` and `aarch64-apple-darwin`; never linked or run.
-     `tests/apple.rs` runs on a Mac with `IRONKEYS_TEST_APPLE=1`.
+     its tag, `ironkeys.p256.<role>.<label>`. Built, linked and
+     unit-tested on macOS in CI (no Keychain or Secure Enclave operation is
+     exercised there); iOS type-checked only; the device test
+     (`tests/apple.rs`) needs a Mac with `IRONKEYS_TEST_APPLE=1` and has not
+     been run.
    - **Android (compile-only, never run).** `android::Keystore`,
      `AndroidSigner`, `AndroidKeyAgreement`, `android::create`, `report` and
      `delete`, over `ironkeys-android`'s hand-declared JNI. P-256 signing (API
@@ -121,7 +123,11 @@ signing.
      StrongBox declaration does not follow a key that fell back to the TEE,
      and a software, unknown or unknown-secure key carries none. The Apple
      provider attaches its declaration only to a key in the Secure Enclave.
-     IronKeys shows no prompt: the app shows `BiometricPrompt`, and passes
+     IronKeys shows no prompt: for a per-use key it prepares each operation
+     and the app authenticates its `CryptoObject` with `BiometricPrompt`
+     (see "Per-use authentication and hardware sealing on mobile"). An
+     AES-256-GCM key (`create_sealer`, `AndroidSealer`) implements
+     `SymmetricSealer`. The app passes
      the `JavaVM` and `Context` from `ndk-context` or `android-activity`. Built for
      `x86_64-linux-android` and `aarch64-linux-android`; never run. The
      emulator test, `scripts/test-android-emulator.sh`, is built and has not
@@ -129,8 +135,9 @@ signing.
      and no biometric enrollment change.
    - **Wrapped identities (software custody).** `wrapped::WrappedSigner`
      (Ed25519) and `WrappedAgreement` (X25519) keep a 32-byte seed sealed to
-     a P-256 `KeyAgreement` (an Enclave or Keystore key) and unwrap it into
-     memory for one operation. The blob format is in `src/wrapped.rs`. The
+     a P-256 `KeyAgreement` (scheme 1: an Enclave key) or by a
+     `SymmetricSealer` (scheme 2: a Keystore AES key, the Android choice; see
+     below), and unwrap it into memory for one operation. The blob format is in `src/wrapped.rs`. The
      sealing is composed here from IronCrypto primitives (P-256 ECDH,
      HKDF-SHA256 over both public keys, AES-256-GCM through `Sealer`), since
      no released IronCrypto has an HPKE receiver over an external
@@ -161,6 +168,127 @@ signing.
    its `CustodyPolicy` and custody reporting are still its own.
 
 Each step should leave IPG's full test matrix passing.
+
+## Per-use authentication and hardware sealing on mobile
+
+Decided by the owner on 2026-12-03:
+
+- **Ask on every use, on both platforms.** `AccessPolicy::user_presence()`
+  requires an authentication (strong biometry or the device passcode) for
+  each private-key or secret-key operation. No authentication is reused for
+  a second operation.
+- **Accepted limitations.** The Android provider's minimum stays API 30. No
+  key attestation chain is returned. On Android the ECDH shared secret
+  passes through a Java `byte[]`, which IronKeys overwrites after copying but
+  which the Java heap may have copied first.
+- **`apple-keychain` stays,** as an explicit opt-in only (below).
+
+### Android: two phases per operation
+
+A key created with `setUserAuthenticationParameters(0, AUTH_BIOMETRIC_STRONG
+| AUTH_DEVICE_CREDENTIAL)` (and `setInvalidatedByBiometricEnrollment(false)`)
+can be used only through a `Signature`, `Cipher` or `KeyAgreement` that a
+`BiometricPrompt` authenticated as a `CryptoObject`. IronKeys shows no UI,
+so each operation goes in two phases:
+
+1. **Prepare (Rust).** `AndroidSigner::prepare()`,
+   `AndroidKeyAgreement::prepare()`, `AndroidSealer::prepare_seal()` or
+   `AndroidSealer::prepare_open(sealed)` initializes the JCA object with the
+   key and wraps it in a `BiometricPrompt.CryptoObject`. `crypto_object()`
+   returns it as a JNI global reference, valid while the prepared value
+   lives.
+2. **Authenticate (the app).** The app passes that `jobject` to its Kotlin or
+   Java side (a native method's return value, or a field it reads), builds a
+   `BiometricPrompt` with `setAllowedAuthenticators(BIOMETRIC_STRONG |
+   DEVICE_CREDENTIAL)`, and calls `authenticate(cryptoObject,
+   cancellationSignal, executor, callback)` with that same object.
+3. **Finish (Rust).** From `onAuthenticationSucceeded`, the app calls a
+   native method that uses the prepared value once: `PreparedSigner`
+   implements `Signer`, `PreparedAgreement` implements `KeyAgreement`, and
+   `PreparedSeal` and `PreparedOpen` implement `SymmetricSealer`. A second
+   use is refused with `ProviderRefused`; a `PreparedOpen` refuses any value
+   but the one it was prepared for with `InvalidParameter`. On failure or
+   cancellation the app drops the prepared value.
+
+A plain `sign`, `agree`, `seal` or `open` on a per-use key is refused with
+`ProviderRefused` before the Keystore is asked (`KeyReport::per_use`, from
+`KeyInfo` validity -1). A prepared operation that the prompt did not
+authenticate is refused by the Keystore itself. A device unlock authorizes
+no per-use operation; the emulator test checks that after a PIN unlock.
+
+`create` checks the new key's `KeyInfo` against the policy (required, types,
+enrollment rule, and a validity of -1 for per-use or the exact window
+otherwise) and deletes and refuses a key that does not match. It never
+keeps a key with a time window when every use was asked for.
+
+### API levels
+
+| Fact | Level | Source |
+| --- | --- | --- |
+| `CryptoObject(Signature)`, `(Cipher)`, `(Mac)` | API 28 | <https://developer.android.com/reference/android/hardware/biometrics/BiometricPrompt.CryptoObject> |
+| `CryptoObject(KeyAgreement)`, `getKeyAgreement()` | "Added in version 36.1" (Android 16 QPR2) | same page |
+| `Build.VERSION.SDK_INT_FULL` | API 36; 36.1 is 3600001 (`VERSION_CODES_FULL.BAKLAVA_1`) | <https://developer.android.com/reference/android/os/Build.VERSION> |
+| `setUserAuthenticationParameters(timeout, type)`; timeout 0 means every use | API 30 | <https://developer.android.com/reference/android/security/keystore/KeyGenParameterSpec.Builder> |
+| `setRandomizedEncryptionRequired`: IND-CPA by default; a caller GCM IV is refused when encrypting | API 23 | same page |
+| `getUserAuthenticationValidityDurationSeconds()` is -1 for every use; secret-key `KeyInfo` through `SecretKeyFactory` | API 23 | <https://developer.android.com/reference/android/security/keystore/KeyInfo> |
+
+The 3600001 value was read with `javap` from the SDK's `android-37.0`
+`android.jar`; the `android-35` and `android-36` jars have no
+`CryptoObject(KeyAgreement)` constructor.
+
+Signing and sealing keys can therefore be per-use on every supported
+release (API 30 and later). A per-use **agreement** key needs Android 16
+QPR2: below `SDK_INT_FULL` 3600001, `create` refuses it with
+`OpenError::Unsupported` before generating anything, and
+`AndroidKeyAgreement::prepare` refuses likewise. No time window is
+substituted. A caller who wants agreement on older releases chooses a policy
+with a window (`auth_validity_secs` above zero) knowingly.
+
+### Wrapped seeds: sealed with AES on Android
+
+A wrapped identity over a P-256 Keystore agreement key would inherit the
+36.1 limit: under per-use authentication it could not be unwrapped on any
+earlier release. On Android the seed is therefore sealed with the Keystore
+AES-256-GCM key instead (`wrapped::WrappedSigner::generate_sealed`, blob
+scheme 2, 140 bytes): `Cipher` CryptoObjects exist from API 28, below the
+provider's minimum, so per-use unwrapping works on every supported release,
+and AES-GCM in the Keystore is a single operation where the agreement scheme
+needs an ECDH plus a software KDF and AEAD. Apple keeps scheme 1 (P-256 ECDH
+to an Enclave key): the Enclave holds no AES keys, and the system prompts
+inside `SecKeyCopyKeyExchangeResult`, so no two-phase flow is needed there.
+
+### Symmetric sealer
+
+`SymmetricSealer` (`src/sealer.rs`) seals and opens short secrets with an
+AEAD key that a platform holds; `custody()` is where the symmetric key
+lives. The plaintext is in process memory before sealing and after opening.
+`android::create_sealer` and `AndroidSealer` implement it with an
+AES-256-GCM Keystore key under the same rules as the asymmetric keys:
+custody from `KeyInfo`, declarations by level, the policy rechecked after
+generation with the key deleted on refusal, and per-use authentication
+through a `Cipher` CryptoObject. The Keystore chooses every IV. The sealed
+format is versioned (`IKSL`, version 1) and binds the header, the IV and
+the caller's associated data; a failed open leaves no plaintext in the
+output. There is no Apple implementation: the Secure Enclave holds P-256
+keys only. The format is tested by property and break tests (round trip,
+every byte flipped, wrong associated data, wrong key, version refusal,
+output wiping), not by invented vectors; AES-GCM itself is IronCrypto's and
+the Keystore's.
+
+### Apple
+
+Under `user_presence()` the system asks on every private-key operation.
+IronKeys passes no `LAContext` (`kSecUseAuthenticationContext`) when it
+finds or uses a key and sets no reuse duration, so no authenticated context
+exists for a later operation to reuse. One authentication covering several
+operations was considered and **decided against** (it would also need the
+Objective-C runtime).
+
+`Backing::Keychain` exists for the simulator and for Macs without a Secure
+Enclave, so that an app can run and be tested there. It is chosen only
+explicitly: `apple::create` never falls back to it when the Enclave is
+missing or refuses, and the `Hardware`, `NonExportable` and
+`DeclaredValidated` policies refuse a Keychain key.
 
 ## Post-quantum migration inventory
 
@@ -394,20 +522,12 @@ claim that IronKeys, or a deployment, meets it.
   parser, or extracting the fields without building a tree, would close this.
 - **Attestation.** TPM key attestation verification is not custody. It could
   live here, in IronPKI, or stay in IPG.
-- **Symmetric sealing in hardware.** The Android Keystore can hold an
-  AES-256-GCM key (StrongBox or TEE) and seal a database key with it, the IV
-  chosen by the Keystore. No IronKeys trait covers "seal and open with a
-  platform-bound symmetric key", so that operation is not exposed. A
-  proposal for the owner: a `Sealer`-like trait in IronKeys,
-  `fn seal(&self, aad, plaintext) -> Result<Vec<u8>>` and
-  `fn open(&self, aad, sealed, out: &mut Zeroizing<..>)`, with `custody()`
-  meaning where the symmetric key lives (the plaintext is in process memory
-  on both sides, as for any envelope). Until then the consumer wraps a
-  database key with IronCrypto over a P-256 `KeyAgreement`.
-- **One authentication, several operations.** Apple keys under user
-  presence prompt on every private-key operation. An `LAContext` with a
-  reuse duration, passed as `kSecUseAuthenticationContext`, would allow
-  one prompt for several operations; it needs the Objective-C runtime.
+- **Symmetric sealing in hardware.** Done: `SymmetricSealer` and the
+  Android `AndroidSealer`; see "Per-use authentication and hardware sealing
+  on mobile". No Apple implementation exists or is planned (the Enclave
+  holds no AES keys).
+- **One authentication, several operations.** Decided against
+  (2026-12-03): every use asks, on both platforms.
 - **Remote attestation.** The Android provider reports the Keystore's
   `KeyInfo`; it does not return the key attestation certificate chain a
   remote verifier needs. Apple offers App Attest for the app, not per-key

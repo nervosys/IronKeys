@@ -26,6 +26,8 @@
 
 pub use ic_core::sig::{Custody, SignatureAlgorithm, Signer};
 pub use ic_core::{Error, ErrorKind, Result};
+#[cfg(feature = "std")]
+pub use sealer::{SealAlgorithm, SymmetricSealer};
 
 #[cfg(any(feature = "apple", feature = "android"))]
 pub mod access;
@@ -40,6 +42,8 @@ pub mod declared;
 pub mod inventory;
 #[cfg(feature = "kms")]
 pub mod kms;
+#[cfg(feature = "std")]
+mod oneshot;
 #[cfg(feature = "wrapped")]
 mod p256;
 #[cfg(any(
@@ -51,6 +55,8 @@ mod p256;
 mod p384;
 #[cfg(feature = "pkcs11")]
 pub mod pkcs11;
+#[cfg(feature = "std")]
+pub mod sealer;
 #[cfg(feature = "software")]
 pub mod software;
 #[cfg(feature = "tpm2")]

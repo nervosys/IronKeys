@@ -2,8 +2,10 @@
 
 The native Android boundary for [IronKeys](https://crates.io/crates/ironkeys):
 hand-declared JNI, called through the function table of the app's Java VM, to
-generate and use non-exportable keys in the Android Keystore and read their
-`KeyInfo`. Android only; it is empty on other systems.
+generate and use non-exportable keys in the Android Keystore (P-256,
+Ed25519, X25519 and AES-256-GCM), read their `KeyInfo`, and prepare
+operations as `BiometricPrompt.CryptoObject`s for keys that ask on every
+use. Android only; it is empty on other systems.
 
 This crate contains `unsafe` code, confined to the JNI calls. Use it through
 `ironkeys` with the `android` feature. The JNI function-table layout is

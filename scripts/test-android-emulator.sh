@@ -15,9 +15,12 @@
 # IRONKEYS_TEST_ANDROID_AUTH=1 also runs the user-authentication phases: it
 # sets the device PIN to 1234 (a secure lock screen is needed to create
 # authentication-bound keys), creates keys under AccessPolicy::user_presence(),
-# checks their KeyInfo, checks that use without authentication is refused,
-# locks and unlocks the device with the PIN, checks that use then succeeds,
-# and clears the PIN. Use it only on a test emulator.
+# which asks on every use, checks their KeyInfo (validity -1), checks that no
+# use without a prompt over that very operation succeeds, locks and unlocks
+# the device with the PIN, checks that the unlock authorized nothing, and
+# clears the PIN. The success path needs a real BiometricPrompt over the
+# operation's CryptoObject, which app_process cannot show, so it is not run
+# here. Use it only on a test emulator.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -67,7 +70,7 @@ if [ "${IRONKEYS_TEST_ANDROID_AUTH:-0}" = 1 ]; then
     "$adb" shell locksettings set-pin 1234 >/dev/null
     run auth-create || status=1
     # Lock, wake and unlock with the PIN: the unlock is a device-credential
-    # authentication the Keystore accepts for 30 seconds.
+    # authentication, which a per-use key must not accept.
     "$adb" shell input keyevent KEYCODE_SLEEP
     sleep 2
     "$adb" shell input keyevent KEYCODE_WAKEUP

@@ -2,14 +2,47 @@
 
 ## Unreleased
 
+- Per-use authentication and hardware sealing on mobile (owner decisions of
+  2026-12-03; `docs/DESIGN.md`):
+  - `AccessPolicy::user_presence()` now asks on **every use**, on both
+    platforms (Android: `setUserAuthenticationParameters(0, ...)`, still not
+    invalidated by biometric enrollment). `AccessPolicy::per_use()`. One
+    authentication for several operations is decided against.
+  - Android: two-phase operations for per-use keys. `AndroidSigner::prepare`,
+    `AndroidKeyAgreement::prepare`, `AndroidSealer::prepare_seal` and
+    `prepare_open` return one-shot `PreparedSigner`, `PreparedAgreement`,
+    `PreparedSeal` and `PreparedOpen`, whose `crypto_object()` the app
+    authenticates with `BiometricPrompt`. A plain operation on a per-use key
+    is refused with `ProviderRefused`. `KeyReport::per_use`.
+  - A per-use agreement key needs Android 16 QPR2 (`SDK_INT_FULL` 3600001,
+    `CryptoObject(KeyAgreement)`); below it `create` and `prepare` refuse
+    with `Unsupported`. `Keystore::sdk_int_full`,
+    `supports_per_use_agreement`.
+  - `create` checks that the new key's `KeyInfo` shows the authentication
+    asked for, and deletes and refuses it otherwise.
+  - `SymmetricSealer` and `SealAlgorithm` (`ironkeys::sealer`, versioned
+    `IKSL` format); `android::create_sealer` and `AndroidSealer`, an
+    AES-256-GCM Keystore key with the IV chosen by the Keystore, under the
+    same custody, declaration and policy rules as the asymmetric keys. No
+    Apple implementation (the Enclave holds no AES keys).
+  - `wrapped`: scheme 2, a 140-byte blob whose seed is sealed by a
+    `SymmetricSealer` (`generate_sealed`, `open_sealed`, `sealed_seed`); the
+    Android choice, so that per-use unwrapping works on every supported
+    release.
+  - Apple: documented that every private-key operation prompts (no
+    `LAContext` is passed) and that `Backing::Keychain` is an explicit
+    opt-in for the simulator and Macs without an Enclave, never a fallback.
+  - Device test: sealer, prepared operations, scheme-2 identities, the
+    36.1 gate, per-use `KeyInfo`, and that a device unlock authorizes no
+    per-use operation.
 - Adds mobile key custody, for IronChat:
   - `ironkeys::apple` (feature `apple`) and `crates/ironkeys-apple` 0.2.0:
     P-256 signing and agreement keys in the Secure Enclave or the Keychain,
     through hand-declared Security.framework and CoreFoundation.
-    **Apple: compile-only, never run.** Type-checked for
-    `aarch64-apple-ios` and `aarch64-apple-darwin`; never linked or run on a
-    Mac, iPhone or simulator. `tests/apple.rs` runs on a Mac with
-    `IRONKEYS_TEST_APPLE=1`.
+    **Apple status:** built, linked and unit-tested on macOS in CI (no
+    Keychain or Secure Enclave operation is exercised there); iOS
+    type-checked only; the device test (`tests/apple.rs`) needs a Mac with
+    `IRONKEYS_TEST_APPLE=1` and has not been run.
   - `ironkeys::android` (feature `android`) and `crates/ironkeys-android`
     0.2.0: non-exportable P-256 keys (API 30+), and native Ed25519 and
     X25519 keys (API 33+), in the Android Keystore through hand-declared

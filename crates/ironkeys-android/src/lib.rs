@@ -4,8 +4,12 @@
 //! JNI function table of a Java VM the caller supplies. It exposes a [`Vm`]
 //! handle, an attached-thread guard [`Env`], and byte-oriented Keystore
 //! operations: generate a non-exportable key, read its public key and its
-//! `KeyInfo`, sign, agree, delete. Every call checks for a pending Java
-//! exception and reports it as [`Error::Java`] with the exception's class.
+//! `KeyInfo`, sign, agree, seal and open with AES-GCM, delete. Each private-
+//! or secret-key operation can also be split in two ([`Operation`]): the
+//! Java object is initialized first and handed to the app inside a
+//! `BiometricPrompt.CryptoObject`, and finished after the user
+//! authenticates. Every call checks for a pending Java exception and reports
+//! it as [`Error::Java`] with the exception's class.
 //!
 //! With `ironkeys-pkcs11`, `ironkeys-cng` and `ironkeys-apple`, this is the
 //! only IronKeys code that contains `unsafe`. It performs no cryptography: the
@@ -247,6 +251,15 @@ impl GlobalRef {
     }
 }
 
+impl GlobalRef {
+    /// The JNI global reference, for passing to Java (for example to
+    /// `BiometricPrompt.authenticate`). It stays valid while `self` lives;
+    /// the caller must not delete it.
+    pub fn as_raw(&self) -> *mut c_void {
+        self.obj.cast()
+    }
+}
+
 impl Drop for GlobalRef {
     fn drop(&mut self) {
         let vm = Vm { raw: self.vm };
@@ -292,6 +305,11 @@ pub const API_30: i32 = 30;
 pub const API_31: i32 = 31;
 /// Android 13: Curve25519 keys in the Keystore.
 pub const API_33: i32 = 33;
+/// Android 16: `Build.VERSION.SDK_INT_FULL`.
+pub const API_36: i32 = 36;
+/// `Build.VERSION_CODES_FULL.BAKLAVA_1`, Android 16 QPR2 ("36.1"): the first
+/// release with `BiometricPrompt.CryptoObject(KeyAgreement)`.
+pub const SDK_FULL_36_1: i32 = 3_600_001;
 
 /// The Keystore's `KeyInfo` for a key, as reported by the platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,7 +325,8 @@ pub struct KeyInfo {
     /// `getUserAuthenticationType()`: AUTH_DEVICE_CREDENTIAL (1) and
     /// AUTH_BIOMETRIC_STRONG (2), ORed.
     pub user_auth_type: i32,
-    /// `getUserAuthenticationValidityDurationSeconds()`.
+    /// `getUserAuthenticationValidityDurationSeconds()`: -1 if
+    /// authentication is required for every use of the key.
     pub user_auth_validity_secs: i32,
     /// `isInvalidatedByBiometricEnrollment()`.
     pub invalidated_by_biometric_enrollment: bool,
@@ -333,27 +352,35 @@ pub enum KeyKind {
     Ed25519Sign,
     /// X25519 (`XDH`, `x25519`, `PURPOSE_AGREE_KEY`, API 33+).
     X25519Agree,
+    /// AES-256 for GCM without padding (`AES`, `PURPOSE_ENCRYPT |
+    /// PURPOSE_DECRYPT`), with randomized encryption required, so the
+    /// Keystore chooses every IV.
+    Aes256Gcm,
 }
 
 impl KeyKind {
     fn generator(self) -> &'static CStr {
         match self {
             Self::X25519Agree => c"XDH",
+            Self::Aes256Gcm => c"AES",
             _ => c"EC",
         }
     }
-    fn curve(self) -> &'static CStr {
+    fn curve(self) -> Option<&'static CStr> {
         match self {
-            Self::EcP256Sign | Self::EcP256Agree => c"secp256r1",
-            Self::Ed25519Sign => c"ed25519",
-            Self::X25519Agree => c"x25519",
+            Self::EcP256Sign | Self::EcP256Agree => Some(c"secp256r1"),
+            Self::Ed25519Sign => Some(c"ed25519"),
+            Self::X25519Agree => Some(c"x25519"),
+            Self::Aes256Gcm => None,
         }
     }
     fn purposes(self) -> jint {
-        // KeyProperties.PURPOSE_SIGN | PURPOSE_VERIFY, or PURPOSE_AGREE_KEY.
+        // KeyProperties.PURPOSE_SIGN | PURPOSE_VERIFY, PURPOSE_AGREE_KEY, or
+        // PURPOSE_ENCRYPT | PURPOSE_DECRYPT.
         match self {
             Self::EcP256Sign | Self::Ed25519Sign => 4 | 8,
             Self::EcP256Agree | Self::X25519Agree => 64,
+            Self::Aes256Gcm => 1 | 2,
         }
     }
     fn digest(self) -> Option<&'static CStr> {
@@ -369,8 +396,9 @@ impl KeyKind {
 /// with `setUserAuthenticationParameters(timeout_secs, types)` (API 30+).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserAuth {
-    /// Seconds an authentication stays valid; 0 means every use, which needs
-    /// a `BiometricPrompt.CryptoObject` this crate cannot supply.
+    /// Seconds an authentication stays valid; 0 means every use, which the
+    /// app authorizes with a `BiometricPrompt.CryptoObject` over an
+    /// [`Operation`].
     pub timeout_secs: i32,
     /// `KeyProperties.AUTH_*` flags, ORed.
     pub types: i32,
@@ -393,6 +421,46 @@ pub struct KeySpec<'a> {
     pub invalidated_by_biometric_enrollment: bool,
     /// `setUnlockedDeviceRequired`.
     pub unlocked_device_required: bool,
+}
+
+/// What a prepared [`Operation`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperationKind {
+    /// A `java.security.Signature` initialized for signing.
+    Sign,
+    /// A `javax.crypto.KeyAgreement` initialized with the private key.
+    Agree,
+    /// A `javax.crypto.Cipher` initialized for AES-GCM encryption.
+    Encrypt,
+    /// A `javax.crypto.Cipher` initialized for AES-GCM decryption.
+    Decrypt,
+}
+
+/// A Keystore operation initialized and not yet finished.
+///
+/// For a key that requires user authentication for every use, the app
+/// passes [`Operation::crypto_object`] to `BiometricPrompt.authenticate`;
+/// once the prompt succeeds, the same Java object, now authorized, is
+/// finished with [`Env::finish_sign`], [`Env::finish_agree`] or
+/// [`Env::finish_cipher`]. An operation is good for one use.
+pub struct Operation {
+    kind: OperationKind,
+    object: GlobalRef,
+    crypto: Option<GlobalRef>,
+}
+
+impl Operation {
+    /// What the operation does.
+    pub fn kind(&self) -> OperationKind {
+        self.kind
+    }
+
+    /// The `android.hardware.biometrics.BiometricPrompt.CryptoObject` over
+    /// the operation, as a JNI global reference valid while `self` lives,
+    /// or `None` if none was made.
+    pub fn crypto_object(&self) -> Option<*mut c_void> {
+        self.crypto.as_ref().map(GlobalRef::as_raw)
+    }
 }
 
 /// Arguments for the `Call*MethodA` functions.
@@ -791,21 +859,53 @@ impl Env<'_> {
         let _ = self.take_exception();
     }
 
-    /// `android.os.Build.VERSION.SDK_INT`.
-    pub fn sdk_int(&self) -> Result<i32> {
+    fn build_version_int(&self, name: &CStr) -> Result<i32> {
         let cls = self.class(c"android/os/Build$VERSION")?;
         let t = self.table();
         let field = t.GetStaticFieldID.ok_or(Error::Null("GetStaticFieldID"))?;
         let get = t
             .GetStaticIntField
             .ok_or(Error::Null("GetStaticIntField"))?;
-        // SAFETY: `cls` is Build.VERSION, which has a static int SDK_INT.
-        let id = unsafe { field(self.env, cls, c"SDK_INT".as_ptr(), c"I".as_ptr()) };
+        // SAFETY: `cls` is Build.VERSION and `name` is NUL-terminated; a
+        // missing field returns null with an exception pending.
+        let id = unsafe { field(self.env, cls, name.as_ptr(), c"I".as_ptr()) };
         let id = self.non_null(id, "GetStaticFieldID")?;
-        // SAFETY: `id` is the static int field of `cls`.
+        // SAFETY: `id` is a static int field of `cls`.
         let v = unsafe { get(self.env, cls, id) };
         self.check()?;
         Ok(v)
+    }
+
+    /// `android.os.Build.VERSION.SDK_INT`.
+    pub fn sdk_int(&self) -> Result<i32> {
+        self.build_version_int(c"SDK_INT")
+    }
+
+    /// `android.os.Build.VERSION.SDK_INT_FULL` (major * 100000 + minor) on
+    /// API 36 and later; below it, `SDK_INT * 100000`, since those releases
+    /// had no minor versions.
+    pub fn sdk_int_full(&self) -> Result<i32> {
+        let sdk = self.sdk_int()?;
+        if sdk >= API_36 {
+            self.build_version_int(c"SDK_INT_FULL")
+        } else {
+            Ok(sdk.saturating_mul(100_000))
+        }
+    }
+
+    /// A global reference to the object behind a local reference.
+    fn global(&self, local: jobject) -> Result<GlobalRef> {
+        let new = self
+            .table()
+            .NewGlobalRef
+            .ok_or(Error::Null("NewGlobalRef"))?;
+        // SAFETY: `local` is a live local reference.
+        let global = unsafe { new(self.env, local) };
+        let global = self.non_null(global, "NewGlobalRef")?;
+        Ok(GlobalRef {
+            vm: self.vm.raw,
+            obj: global,
+        })
     }
 
     /// A global reference to `context.getApplicationContext()`.
@@ -826,17 +926,7 @@ impl Env<'_> {
             &[],
             "Context.getApplicationContext",
         )?;
-        let new = self
-            .table()
-            .NewGlobalRef
-            .ok_or(Error::Null("NewGlobalRef"))?;
-        // SAFETY: `app` is a live local reference.
-        let global = unsafe { new(self.env, app) };
-        let global = self.non_null(global, "NewGlobalRef")?;
-        Ok(GlobalRef {
-            vm: self.vm.raw,
-            obj: global,
-        })
+        self.global(app)
     }
 
     /// `context.getPackageManager().hasSystemFeature(name)`.
@@ -877,8 +967,8 @@ impl Env<'_> {
         Ok(ks)
     }
 
-    /// Generate a non-exportable key pair in AndroidKeyStore and return its
-    /// public key as DER `SubjectPublicKeyInfo`.
+    /// Generate a non-exportable key in AndroidKeyStore and return its public
+    /// key as DER `SubjectPublicKeyInfo`, or nothing for an AES key.
     pub fn generate(&self, spec: &KeySpec<'_>) -> Result<Vec<u8>> {
         const BUILDER: &CStr = c"android/security/keystore/KeyGenParameterSpec$Builder";
         let alias = self.string(spec.alias)?;
@@ -892,17 +982,44 @@ impl Env<'_> {
             let _ = self.call_object(b, BUILDER, name, sig, args)?;
             Ok(())
         };
-        let curve = self.cstring(spec.kind.curve())?;
-        let curve = self.new_object(
-            c"java/security/spec/ECGenParameterSpec",
-            c"(Ljava/lang/String;)V",
-            &[obj(curve)],
-        )?;
-        set(
-            c"setAlgorithmParameterSpec",
-            c"(Ljava/security/spec/AlgorithmParameterSpec;)Landroid/security/keystore/KeyGenParameterSpec$Builder;",
-            &[obj(curve)],
-        )?;
+        if let Some(curve) = spec.kind.curve() {
+            let curve = self.cstring(curve)?;
+            let curve = self.new_object(
+                c"java/security/spec/ECGenParameterSpec",
+                c"(Ljava/lang/String;)V",
+                &[obj(curve)],
+            )?;
+            set(
+                c"setAlgorithmParameterSpec",
+                c"(Ljava/security/spec/AlgorithmParameterSpec;)Landroid/security/keystore/KeyGenParameterSpec$Builder;",
+                &[obj(curve)],
+            )?;
+        } else {
+            let modes = self.string_array(&[c"GCM"])?;
+            set(
+                c"setBlockModes",
+                c"([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;",
+                &[obj(modes)],
+            )?;
+            let paddings = self.string_array(&[c"NoPadding"])?;
+            set(
+                c"setEncryptionPaddings",
+                c"([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;",
+                &[obj(paddings)],
+            )?;
+            set(
+                c"setKeySize",
+                c"(I)Landroid/security/keystore/KeyGenParameterSpec$Builder;",
+                &[int(256)],
+            )?;
+            // The default, set explicitly: caller-supplied IVs are refused
+            // when encrypting, so the Keystore picks every IV.
+            set(
+                c"setRandomizedEncryptionRequired",
+                c"(Z)Landroid/security/keystore/KeyGenParameterSpec$Builder;",
+                &[boolean(true)],
+            )?;
+        }
         if let Some(digest) = spec.kind.digest() {
             let digests = self.string_array(&[digest])?;
             set(
@@ -952,6 +1069,30 @@ impl Env<'_> {
         )?;
         let algorithm = self.cstring(spec.kind.generator())?;
         let provider = self.cstring(c"AndroidKeyStore")?;
+        if spec.kind == KeyKind::Aes256Gcm {
+            let kg = self.call_static_object(
+                c"javax/crypto/KeyGenerator",
+                c"getInstance",
+                c"(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyGenerator;",
+                &[obj(algorithm), obj(provider)],
+            )?;
+            self.call_void(
+                kg,
+                c"javax/crypto/KeyGenerator",
+                c"init",
+                c"(Ljava/security/spec/AlgorithmParameterSpec;)V",
+                &[obj(params)],
+            )?;
+            let _ = self.call_object_non_null(
+                kg,
+                c"javax/crypto/KeyGenerator",
+                c"generateKey",
+                c"()Ljavax/crypto/SecretKey;",
+                &[],
+                "KeyGenerator.generateKey",
+            )?;
+            return Ok(Vec::new());
+        }
         let kpg = self.call_static_object(
             c"java/security/KeyPairGenerator",
             c"getInstance",
@@ -1035,19 +1176,27 @@ impl Env<'_> {
         )
     }
 
-    /// Whether the private key under `alias` refuses to give its encoding:
-    /// `Key.getEncoded()` returns null for a non-exportable Keystore key.
+    /// Whether the private or secret key under `alias` refuses to give its
+    /// encoding: `Key.getEncoded()` returns null for a Keystore key.
     pub fn private_key_is_unexportable(&self, alias: &str) -> Result<bool> {
         let key = self.private_key(alias)?;
         let der = self.call_object(key, c"java/security/Key", c"getEncoded", c"()[B", &[])?;
         Ok(der.is_null())
     }
 
-    /// The Keystore's `KeyInfo` for the private key under `alias`.
+    /// The Keystore's `KeyInfo` for the private or secret key under `alias`.
     pub fn key_info(&self, alias: &str) -> Result<KeyInfo> {
         const INFO: &CStr = c"android/security/keystore/KeyInfo";
         let sdk = self.sdk_int()?;
         let key = self.private_key(alias)?;
+        let secret_class = self.class(c"javax/crypto/SecretKey")?;
+        let is_instance = self
+            .table()
+            .IsInstanceOf
+            .ok_or(Error::Null("IsInstanceOf"))?;
+        // SAFETY: `key` and `secret_class` are live local references.
+        let secret = unsafe { is_instance(self.env, key, secret_class) } != JNI_FALSE;
+        self.check()?;
         let algorithm = self.call_object_non_null(
             key,
             c"java/security/Key",
@@ -1057,21 +1206,40 @@ impl Env<'_> {
             "Key.getAlgorithm",
         )?;
         let provider = self.cstring(c"AndroidKeyStore")?;
-        let factory = self.call_static_object(
-            c"java/security/KeyFactory",
-            c"getInstance",
-            c"(Ljava/lang/String;Ljava/lang/String;)Ljava/security/KeyFactory;",
-            &[obj(algorithm), obj(provider)],
-        )?;
         let info_class = self.class(INFO)?;
-        let info = self.call_object_non_null(
-            factory,
-            c"java/security/KeyFactory",
-            c"getKeySpec",
-            c"(Ljava/security/Key;Ljava/lang/Class;)Ljava/security/spec/KeySpec;",
-            &[obj(key), obj(info_class)],
-            "KeyFactory.getKeySpec",
-        )?;
+        // KeyInfo's documentation: SecretKeyFactory for a secret key,
+        // KeyFactory for a private key.
+        let info = if secret {
+            let factory = self.call_static_object(
+                c"javax/crypto/SecretKeyFactory",
+                c"getInstance",
+                c"(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/SecretKeyFactory;",
+                &[obj(algorithm), obj(provider)],
+            )?;
+            self.call_object_non_null(
+                factory,
+                c"javax/crypto/SecretKeyFactory",
+                c"getKeySpec",
+                c"(Ljavax/crypto/SecretKey;Ljava/lang/Class;)Ljava/security/spec/KeySpec;",
+                &[obj(key), obj(info_class)],
+                "SecretKeyFactory.getKeySpec",
+            )?
+        } else {
+            let factory = self.call_static_object(
+                c"java/security/KeyFactory",
+                c"getInstance",
+                c"(Ljava/lang/String;Ljava/lang/String;)Ljava/security/KeyFactory;",
+                &[obj(algorithm), obj(provider)],
+            )?;
+            self.call_object_non_null(
+                factory,
+                c"java/security/KeyFactory",
+                c"getKeySpec",
+                c"(Ljava/security/Key;Ljava/lang/Class;)Ljava/security/spec/KeySpec;",
+                &[obj(key), obj(info_class)],
+                "KeyFactory.getKeySpec",
+            )?
+        };
         let flag = |name: &CStr| self.call_bool(info, INFO, name, c"()Z", &[]);
         let inside = flag(c"isInsideSecureHardware")?;
         let security_level = if sdk >= API_31 {
@@ -1129,8 +1297,72 @@ impl Env<'_> {
 
     /// Sign `message` with the private key under `alias`, using the JCA
     /// signature algorithm `algorithm` (`SHA256withECDSA` or `Ed25519`).
-    /// ECDSA signatures come back DER-encoded.
+    /// ECDSA signatures come back DER-encoded. A key that requires
+    /// authentication for every use fails here; use [`Env::prepare_sign`].
     pub fn sign(&self, alias: &str, algorithm: &CStr, message: &[u8]) -> Result<Vec<u8>> {
+        let op = self.prepare_sign(alias, algorithm)?;
+        self.finish_sign(&op, message)
+    }
+
+    /// Agree with the private key under `alias` and a peer public key given
+    /// as DER `SubjectPublicKeyInfo`. `algorithm` is the JCA key-agreement
+    /// name (`ECDH` or `XDH`) and `key_factory` the key-factory name for the
+    /// peer (`EC` or `XDH`). The Java copy of the secret is overwritten before
+    /// this returns.
+    pub fn agree(
+        &self,
+        alias: &str,
+        algorithm: &CStr,
+        key_factory: &CStr,
+        peer_spki: &[u8],
+    ) -> Result<SecretBytes> {
+        let op = self.prepare_agree(alias, algorithm, false)?;
+        self.finish_agree(&op, key_factory, peer_spki)
+    }
+
+    /// Wrap an initialized Java operation and, if asked, the
+    /// `BiometricPrompt.CryptoObject` over it.
+    fn operation(
+        &self,
+        kind: OperationKind,
+        object: jobject,
+        crypto_object: bool,
+    ) -> Result<Operation> {
+        let crypto = if crypto_object {
+            let sig = match kind {
+                OperationKind::Sign => c"(Ljava/security/Signature;)V",
+                OperationKind::Agree => c"(Ljavax/crypto/KeyAgreement;)V",
+                OperationKind::Encrypt | OperationKind::Decrypt => c"(Ljavax/crypto/Cipher;)V",
+            };
+            let o = self.new_object(
+                c"android/hardware/biometrics/BiometricPrompt$CryptoObject",
+                sig,
+                &[obj(object)],
+            )?;
+            Some(self.global(o)?)
+        } else {
+            None
+        };
+        Ok(Operation {
+            kind,
+            object: self.global(object)?,
+            crypto,
+        })
+    }
+
+    fn require_kind(op: &Operation, kind: OperationKind) -> Result<()> {
+        if op.kind == kind {
+            Ok(())
+        } else {
+            Err(Error::Input(
+                "the operation was prepared for something else",
+            ))
+        }
+    }
+
+    /// Initialize a `Signature` with the private key under `alias`, and wrap
+    /// it in a `BiometricPrompt.CryptoObject` for the app to authenticate.
+    pub fn prepare_sign(&self, alias: &str, algorithm: &CStr) -> Result<Operation> {
         let key = self.private_key(alias)?;
         let name = self.cstring(algorithm)?;
         let sig = self.call_static_object(
@@ -1146,6 +1378,13 @@ impl Env<'_> {
             c"(Ljava/security/PrivateKey;)V",
             &[obj(key)],
         )?;
+        self.operation(OperationKind::Sign, sig, true)
+    }
+
+    /// Finish a prepared signature over `message`.
+    pub fn finish_sign(&self, op: &Operation, message: &[u8]) -> Result<Vec<u8>> {
+        Self::require_kind(op, OperationKind::Sign)?;
+        let sig = op.object.obj;
         let data = self.byte_array(message)?;
         self.call_void(
             sig,
@@ -1165,19 +1404,45 @@ impl Env<'_> {
         self.read_byte_array(out)
     }
 
-    /// Agree with the private key under `alias` and a peer public key given
-    /// as DER `SubjectPublicKeyInfo`. `algorithm` is the JCA key-agreement
-    /// name (`ECDH` or `XDH`) and `key_factory` the key-factory name for the
-    /// peer (`EC` or `XDH`). The Java copy of the secret is overwritten before
-    /// this returns.
-    pub fn agree(
+    /// Initialize a `KeyAgreement` with the private key under `alias`. With
+    /// `crypto_object`, also wrap it in a `BiometricPrompt.CryptoObject`,
+    /// whose `KeyAgreement` constructor exists only from Android 16 QPR2
+    /// ([`SDK_FULL_36_1`]); below it the constructor lookup fails.
+    pub fn prepare_agree(
         &self,
         alias: &str,
         algorithm: &CStr,
+        crypto_object: bool,
+    ) -> Result<Operation> {
+        let key = self.private_key(alias)?;
+        let name = self.cstring(algorithm)?;
+        let provider = self.cstring(c"AndroidKeyStore")?;
+        let ka = self.call_static_object(
+            c"javax/crypto/KeyAgreement",
+            c"getInstance",
+            c"(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyAgreement;",
+            &[obj(name), obj(provider)],
+        )?;
+        self.call_void(
+            ka,
+            c"javax/crypto/KeyAgreement",
+            c"init",
+            c"(Ljava/security/Key;)V",
+            &[obj(key)],
+        )?;
+        self.operation(OperationKind::Agree, ka, crypto_object)
+    }
+
+    /// Finish a prepared agreement with a peer public key given as DER
+    /// `SubjectPublicKeyInfo`; see [`Env::agree`].
+    pub fn finish_agree(
+        &self,
+        op: &Operation,
         key_factory: &CStr,
         peer_spki: &[u8],
     ) -> Result<SecretBytes> {
-        let key = self.private_key(alias)?;
+        Self::require_kind(op, OperationKind::Agree)?;
+        let ka = op.object.obj;
         let encoded = self.byte_array(peer_spki)?;
         let spec = self.new_object(
             c"java/security/spec/X509EncodedKeySpec",
@@ -1199,21 +1464,6 @@ impl Env<'_> {
             &[obj(spec)],
             "KeyFactory.generatePublic",
         )?;
-        let name = self.cstring(algorithm)?;
-        let provider = self.cstring(c"AndroidKeyStore")?;
-        let ka = self.call_static_object(
-            c"javax/crypto/KeyAgreement",
-            c"getInstance",
-            c"(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyAgreement;",
-            &[obj(name), obj(provider)],
-        )?;
-        self.call_void(
-            ka,
-            c"javax/crypto/KeyAgreement",
-            c"init",
-            c"(Ljava/security/Key;)V",
-            &[obj(key)],
-        )?;
         let _ = self.call_object(
             ka,
             c"javax/crypto/KeyAgreement",
@@ -1231,6 +1481,111 @@ impl Env<'_> {
         )?;
         let out = self.read_byte_array(secret).map(SecretBytes);
         self.wipe_byte_array(secret);
+        out
+    }
+
+    fn aes_gcm(&self) -> Result<jobject> {
+        let name = self.cstring(c"AES/GCM/NoPadding")?;
+        self.call_static_object(
+            c"javax/crypto/Cipher",
+            c"getInstance",
+            c"(Ljava/lang/String;)Ljavax/crypto/Cipher;",
+            &[obj(name)],
+        )
+    }
+
+    /// Initialize an AES-GCM `Cipher` for encryption with the secret key
+    /// under `alias`. The Keystore chooses the IV ([`Env::operation_iv`]).
+    pub fn prepare_encrypt(&self, alias: &str) -> Result<Operation> {
+        let key = self.private_key(alias)?;
+        let cipher = self.aes_gcm()?;
+        // Cipher.ENCRYPT_MODE = 1. No IV is passed: the Keystore refuses a
+        // caller's IV for a key that requires randomized encryption.
+        self.call_void(
+            cipher,
+            c"javax/crypto/Cipher",
+            c"init",
+            c"(ILjava/security/Key;)V",
+            &[int(1), obj(key)],
+        )?;
+        self.operation(OperationKind::Encrypt, cipher, true)
+    }
+
+    /// Initialize an AES-GCM `Cipher` for decryption with the secret key
+    /// under `alias`, the stored `iv` and a 128-bit tag.
+    pub fn prepare_decrypt(&self, alias: &str, iv: &[u8]) -> Result<Operation> {
+        if iv.len() != 12 {
+            return Err(Error::Input("an AES-GCM IV here is 12 bytes"));
+        }
+        let key = self.private_key(alias)?;
+        let cipher = self.aes_gcm()?;
+        let iv = self.byte_array(iv)?;
+        let params = self.new_object(
+            c"javax/crypto/spec/GCMParameterSpec",
+            c"(I[B)V",
+            &[int(128), obj(iv)],
+        )?;
+        // Cipher.DECRYPT_MODE = 2.
+        self.call_void(
+            cipher,
+            c"javax/crypto/Cipher",
+            c"init",
+            c"(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V",
+            &[int(2), obj(key), obj(params)],
+        )?;
+        self.operation(OperationKind::Decrypt, cipher, true)
+    }
+
+    /// The IV of a prepared cipher operation: for encryption, the one the
+    /// Keystore chose.
+    pub fn operation_iv(&self, op: &Operation) -> Result<Vec<u8>> {
+        if !matches!(op.kind, OperationKind::Encrypt | OperationKind::Decrypt) {
+            return Err(Error::Input("only a cipher operation has an IV"));
+        }
+        let iv = self.call_object_non_null(
+            op.object.obj,
+            c"javax/crypto/Cipher",
+            c"getIV",
+            c"()[B",
+            &[],
+            "Cipher.getIV",
+        )?;
+        self.read_byte_array(iv)
+    }
+
+    /// Finish a prepared cipher operation: `updateAAD(aad)` then
+    /// `doFinal(input)`. For encryption the output is the ciphertext with
+    /// the 16-byte tag appended; for decryption, the plaintext. The Java
+    /// copies of the input and the output are overwritten before this
+    /// returns, whether it succeeds or not.
+    pub fn finish_cipher(&self, op: &Operation, aad: &[u8], input: &[u8]) -> Result<SecretBytes> {
+        if !matches!(op.kind, OperationKind::Encrypt | OperationKind::Decrypt) {
+            return Err(Error::Input(
+                "the operation was prepared for something else",
+            ));
+        }
+        let cipher = op.object.obj;
+        let aad = self.byte_array(aad)?;
+        self.call_void(
+            cipher,
+            c"javax/crypto/Cipher",
+            c"updateAAD",
+            c"([B)V",
+            &[obj(aad)],
+        )?;
+        let data = self.byte_array(input)?;
+        let result = self.call_object_non_null(
+            cipher,
+            c"javax/crypto/Cipher",
+            c"doFinal",
+            c"([B)[B",
+            &[obj(data)],
+            "Cipher.doFinal",
+        );
+        self.wipe_byte_array(data);
+        let output = result?;
+        let out = self.read_byte_array(output).map(SecretBytes);
+        self.wipe_byte_array(output);
         out
     }
 }
