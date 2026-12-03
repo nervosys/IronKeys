@@ -5,10 +5,14 @@
 //! what it saw, so the log is the evidence. Phases:
 //!
 //! - 0, all: everything that needs no user authentication.
-//! - 1, auth-create: create keys under `AccessPolicy::user_presence()` and
-//!   read their `KeyInfo` back. Needs a secure lock screen.
-//! - 2, auth-use: use those keys; run within 30 seconds of unlocking the
-//!   device with its PIN.
+//! - 1, auth-create: create keys under `AccessPolicy::user_presence()` (an
+//!   authentication on every use), read their `KeyInfo` back, and check that
+//!   no use without a prompt over that very operation succeeds. Needs a
+//!   secure lock screen.
+//! - 2, auth-use: run just after unlocking the device with its PIN: the same
+//!   uses must still be refused, because an unlock authorizes no per-use
+//!   operation. A real `BiometricPrompt` over a `CryptoObject` cannot be
+//!   driven from `app_process`, so the success path is not exercised here.
 //! - 3, auth-cleanup: delete them.
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -16,13 +20,14 @@ use core::ffi::c_void;
 use ic_core::traits::KeyAgreement as _;
 use ironkeys::access::{AccessPolicy, UserAuth};
 use ironkeys::android::{
-    self, AndroidKeyAgreement, AndroidSigner, AppContext, Keystore, KeystoreValidation, OpenError,
-    Role, SecurityLevel, StrongBox, Vm,
+    self, AndroidKeyAgreement, AndroidSealer, AndroidSigner, AppContext, Keystore,
+    KeystoreValidation, OpenError, Role, SecurityLevel, StrongBox, Vm,
 };
-use ironkeys::wrapped::{WrappedAgreement, WrappedSigner};
+use ironkeys::sealer;
+use ironkeys::wrapped::{self, WrappedAgreement, WrappedSigner};
 use ironkeys::{
     AgreementAlgorithm, Custody, CustodyPolicy, ErrorKind, KeyAgreement, ProviderKind,
-    SignatureAlgorithm, Signer, Validation,
+    SignatureAlgorithm, Signer, SymmetricSealer, Validation,
 };
 use std::sync::Arc;
 
@@ -75,8 +80,10 @@ fn p256_peer(spki: &[u8]) -> ([u8; 65], [u8; 32]) {
 
 fn info(ks: &Keystore) -> R {
     Ok(format!(
-        "SDK_INT {}, StrongBox feature declared: {:?}",
+        "SDK_INT {}, SDK_INT_FULL {}, per-use agreement supported {}, StrongBox feature declared: {:?}",
         ks.sdk_int(),
+        ks.sdk_int_full(),
+        ks.supports_per_use_agreement(),
         ks.strongbox_declared().map_err(e("hasSystemFeature"))?
     ))
 }
@@ -476,6 +483,319 @@ fn require_strongbox(ks: &Keystore) -> R {
     }
 }
 
+const SEAL: &str = "ironkeys-dt-seal";
+const SEAL_HW: &str = "ironkeys-dt-seal-hw";
+
+fn open_sealer(ks: &Keystore, alias: &str) -> Result<AndroidSealer, String> {
+    AndroidSealer::open(ks, alias, KeystoreValidation::NONE, CustodyPolicy::Any)
+        .map_err(e("open sealer"))
+}
+
+fn aes_sealer(ks: &Keystore) -> R {
+    let report = android::create_sealer(
+        ks,
+        SEAL,
+        &NONE,
+        StrongBox::Prefer,
+        KeystoreValidation::NONE,
+        CustodyPolicy::Any,
+    )
+    .map_err(e("create_sealer"))?;
+    ensure(report.unexportable, "the AES key is exportable")?;
+    ensure(
+        report.key_size == 256,
+        "KeyInfo: the AES key is not 256 bits",
+    )?;
+    ensure(
+        !report.per_use,
+        "a key with no authentication reports per-use",
+    )?;
+    let s = open_sealer(ks, SEAL)?;
+    let expected = match report.security_level {
+        SecurityLevel::Software | SecurityLevel::Unknown => Custody::Software,
+        _ => Custody::Hardware,
+    };
+    ensure(
+        s.custody() == expected,
+        "custody does not follow the security level",
+    )?;
+    ensure(s.key_identity() == SEAL.as_bytes(), "key identity")?;
+    let secret = [0x42u8; 32];
+    let a = s.seal(b"db key v1", &secret).map_err(e("seal"))?;
+    let b = s.seal(b"db key v1", &secret).map_err(e("seal again"))?;
+    ensure(a.len() == 32 + sealer::OVERHEAD, "sealed length")?;
+    ensure(&a[..8] == b"IKSL\x01\x01\x0c\x00", "sealed header")?;
+    ensure(a[8..20] != b[8..20], "the Keystore chose the same IV twice")?;
+    let mut out = [0u8; 32];
+    ensure(
+        s.open(b"db key v1", &a, &mut out).map_err(e("open"))? == 32,
+        "opened length",
+    )?;
+    ensure(out == secret, "opened bytes differ")?;
+    let mut out = [0xaau8; 32];
+    let wrong = s.open(b"db key v2", &a, &mut out);
+    ensure(
+        wrong.map_err(|e| e.kind()) == Err(ErrorKind::AuthenticationFailed),
+        "the wrong associated data was not AuthenticationFailed",
+    )?;
+    ensure(
+        out == [0u8; 32],
+        "the output was not wiped after a failed open",
+    )?;
+    let mut tampered = a.clone();
+    tampered[25] ^= 1;
+    let mut out = [0xaau8; 32];
+    ensure(
+        s.open(b"db key v1", &tampered, &mut out)
+            .map_err(|e| e.kind())
+            == Err(ErrorKind::AuthenticationFailed),
+        "a modified ciphertext was not AuthenticationFailed",
+    )?;
+    ensure(out == [0u8; 32], "the output was not wiped after a tamper")?;
+    let mut iv_changed = a.clone();
+    iv_changed[8] ^= 1;
+    ensure(
+        s.open(b"db key v1", &iv_changed, &mut out)
+            .map_err(|e| e.kind())
+            == Err(ErrorKind::AuthenticationFailed),
+        "a modified IV was not AuthenticationFailed",
+    )?;
+    let mut v2 = a.clone();
+    v2[4] = 2;
+    ensure(
+        s.open(b"db key v1", &v2, &mut out).map_err(|e| e.kind()) == Err(ErrorKind::Unsupported),
+        "a version-2 value was not Unsupported",
+    )?;
+    Ok(format!(
+        "security level {}, custody {}; round trip, distinct Keystore IVs, wrong AAD, tamper and IV change refused with the output wiped, version 2 Unsupported",
+        report.security_level.id(),
+        s.custody().id()
+    ))
+}
+
+fn sealer_policy(ks: &Keystore) -> R {
+    let report = android::report(ks, SEAL, Role::SealAes256Gcm).map_err(e("report"))?;
+    let both = Validation::fips140(3, 2, 4242).map_err(e("validation"))?;
+    let both = KeystoreValidation {
+        strongbox: both,
+        trusted_environment: both,
+    };
+    let declared = AndroidSealer::open(ks, SEAL, both, CustodyPolicy::DeclaredValidated);
+    let hardware_level = matches!(
+        report.security_level,
+        SecurityLevel::StrongBox | SecurityLevel::TrustedEnvironment
+    );
+    ensure(
+        declared.is_ok() == hardware_level,
+        "a declaration followed an AES key to a level it was not made for",
+    )?;
+    if report.provider.kind == ProviderKind::AndroidKeystoreSoftware {
+        let made = android::create_sealer(
+            ks,
+            SEAL_HW,
+            &NONE,
+            StrongBox::Never,
+            KeystoreValidation::NONE,
+            CustodyPolicy::Hardware,
+        );
+        ensure(
+            matches!(made, Err(OpenError::Policy)),
+            "a software-level AES key was created under the Hardware policy",
+        )?;
+        ensure(
+            android::report(ks, SEAL_HW, Role::SealAes256Gcm).is_err(),
+            "the refused AES key was left behind",
+        )?;
+        ensure(
+            matches!(
+                AndroidSealer::open(ks, SEAL, KeystoreValidation::NONE, CustodyPolicy::Hardware),
+                Err(OpenError::Policy)
+            ),
+            "a software-level AES key opened under the Hardware policy",
+        )?;
+        Ok("software level: Hardware policy refuses open and create, refused key deleted; declaration not carried".into())
+    } else {
+        Ok(format!(
+            "{} level: declaration carried",
+            report.security_level.id()
+        ))
+    }
+}
+
+fn prepared_operations(ks: &Keystore) -> R {
+    // On keys without authentication, a prepared operation also works, once.
+    let s = open_sealer(ks, SEAL)?;
+    let seal = s.prepare_seal().map_err(e("prepare_seal"))?;
+    ensure(seal.crypto_object().is_some(), "no CryptoObject for a seal")?;
+    let sealed = seal.seal(b"p", b"prepared").map_err(e("prepared seal"))?;
+    ensure(
+        seal.crypto_object().is_none(),
+        "CryptoObject left after use",
+    )?;
+    ensure(
+        seal.seal(b"p", b"again").map_err(|e| e.kind()) == Err(ErrorKind::ProviderRefused),
+        "a prepared seal served twice",
+    )?;
+    let other = s.seal(b"p", b"another").map_err(e("seal"))?;
+    let open = s.prepare_open(&sealed).map_err(e("prepare_open"))?;
+    let mut out = [0u8; 8];
+    ensure(
+        open.open(b"p", &other, &mut out).map_err(|e| e.kind()) == Err(ErrorKind::InvalidParameter),
+        "a prepared open opened a value it was not prepared for",
+    )?;
+    ensure(
+        open.open(b"p", &sealed, &mut out)
+            .map_err(e("prepared open"))?
+            == 8,
+        "length",
+    )?;
+    ensure(&out == b"prepared", "prepared open bytes")?;
+    ensure(
+        open.open(b"p", &sealed, &mut out).map_err(|e| e.kind()) == Err(ErrorKind::ProviderRefused),
+        "a prepared open served twice",
+    )?;
+    let signer = AndroidSigner::open(
+        ks,
+        "ironkeys-dt-sign",
+        Role::SignP256,
+        KeystoreValidation::NONE,
+        CustodyPolicy::Any,
+    )
+    .map_err(e("open signer"))?;
+    let p = signer.prepare().map_err(e("prepare sign"))?;
+    ensure(
+        p.crypto_object().is_some(),
+        "no CryptoObject for a signature",
+    )?;
+    let mut sig = [0u8; 80];
+    let n = p
+        .sign(
+            SignatureAlgorithm::EcdsaP256Sha256,
+            b"prepared",
+            &mut rng(),
+            &mut sig,
+        )
+        .map_err(e("prepared sign"))?;
+    ic_sig::verify_spki(
+        SignatureAlgorithm::EcdsaP256Sha256,
+        signer.public_key(),
+        b"prepared",
+        &sig[..n],
+    )
+    .map_err(e("verify prepared signature"))?;
+    ensure(
+        p.sign(
+            SignatureAlgorithm::EcdsaP256Sha256,
+            b"again",
+            &mut rng(),
+            &mut sig,
+        )
+        .map_err(|e| e.kind())
+            == Err(ErrorKind::ProviderRefused),
+        "a prepared signature served twice",
+    )?;
+    Ok("prepared seal, open and signature each served once; a second use and another value refused".into())
+}
+
+fn sealed_identities(ks: &Keystore) -> R {
+    let sealer: Arc<dyn SymmetricSealer> = Arc::new(open_sealer(ks, SEAL)?);
+    let ctx = b"ironkeys device test";
+    let id = WrappedSigner::generate_sealed(sealer.clone(), ctx, CustodyPolicy::Any)
+        .map_err(e("generate_sealed"))?;
+    ensure(id.blob().len() == wrapped::SEALED_BLOB_LEN, "blob length")?;
+    ensure(
+        wrapped::sealed_seed(id.blob()).is_ok(),
+        "sealed_seed refused its own blob",
+    )?;
+    let mut sig = [0u8; 64];
+    id.sign(SignatureAlgorithm::Ed25519, b"sealed", &mut rng(), &mut sig)
+        .map_err(e("sign"))?;
+    ic_ec::Ed25519VerifyKey::from_bytes(id.raw_public_key())
+        .and_then(|k| k.verify(b"sealed", &sig))
+        .map_err(e("ic-ec verify"))?;
+    let again = WrappedSigner::open_sealed(sealer.clone(), id.blob(), ctx, CustodyPolicy::Any)
+        .map_err(e("reopen"))?;
+    let mut sig2 = [0u8; 64];
+    again
+        .sign(
+            SignatureAlgorithm::Ed25519,
+            b"sealed",
+            &mut rng(),
+            &mut sig2,
+        )
+        .map_err(e("sign after reopen"))?;
+    ensure(sig == sig2, "the reopened seed signs differently")?;
+    let other = WrappedSigner::open_sealed(sealer.clone(), id.blob(), b"other", CustodyPolicy::Any)
+        .map_err(e("open"))?;
+    ensure(
+        other
+            .sign(SignatureAlgorithm::Ed25519, b"m", &mut rng(), &mut sig)
+            .map_err(|e| e.kind())
+            == Err(ErrorKind::AuthenticationFailed),
+        "the wrong context was accepted",
+    )?;
+    let x = WrappedAgreement::generate_sealed(sealer, ctx, CustodyPolicy::Any)
+        .map_err(e("generate_sealed x25519"))?;
+    let peer_private = [0x5c_u8; 32];
+    let mut peer_public = [0u8; 32];
+    ic_ec::X25519::public_key(&peer_private, &mut peer_public).unwrap();
+    let (mut ours, mut theirs) = ([0u8; 32], [0u8; 32]);
+    x.agree(&peer_public, &mut ours).map_err(e("agree"))?;
+    ic_ec::X25519::agree(&peer_private, x.raw_public_key(), &mut theirs).unwrap();
+    ensure(
+        ours == theirs,
+        "sealed X25519 secret differs from the peer's",
+    )?;
+    Ok(format!(
+        "scheme 2: Ed25519 signed, verified and reopened from a {}-byte blob; wrong context refused; X25519 agrees; sealer custody {}",
+        id.blob().len(),
+        id.wrapping_custody().id()
+    ))
+}
+
+fn per_use_agreement_gate(ks: &Keystore) -> R {
+    if ks.supports_per_use_agreement() {
+        return Ok(format!(
+            "SKIP: SDK_INT_FULL {} has CryptoObject(KeyAgreement); per-use agreement is checked in the auth phases",
+            ks.sdk_int_full()
+        ));
+    }
+    let made = android::create(
+        ks,
+        "ironkeys-dt-gate",
+        Role::AgreeP256,
+        &AccessPolicy::user_presence(),
+        StrongBox::Never,
+        KeystoreValidation::NONE,
+        CustodyPolicy::Any,
+    );
+    let gated = match &made {
+        Err(OpenError::Unsupported(why)) => why.contains("Android 16 QPR2"),
+        _ => false,
+    };
+    ensure(
+        gated || !ks.supports(Role::AgreeP256),
+        "a per-use agreement key was not refused for want of CryptoObject(KeyAgreement)",
+    )?;
+    ensure(
+        matches!(made, Err(OpenError::Unsupported(_))),
+        "a per-use agreement key was created below Android 16 QPR2",
+    )?;
+    ensure(
+        android::report(ks, "ironkeys-dt-gate", Role::AgreeP256).is_err(),
+        "a refused per-use agreement key was left behind",
+    )?;
+    let windowed = AccessPolicy {
+        auth_validity_secs: 30,
+        ..AccessPolicy::user_presence()
+    };
+    ensure(!windowed.per_use(), "a windowed policy reports per-use")?;
+    Ok(format!(
+        "SDK_INT_FULL {}: per-use agreement key refused with Unsupported before generation, no key left, no window substituted",
+        ks.sdk_int_full()
+    ))
+}
+
 fn cleanup(ks: &Keystore, aliases: &[&str]) -> R {
     for a in aliases {
         android::delete(ks, a).map_err(e("delete"))?;
@@ -489,46 +809,79 @@ fn cleanup(ks: &Keystore, aliases: &[&str]) -> R {
 
 const AUTH_AGREE: &str = "ironkeys-dt-auth-agree";
 const AUTH_SIGN: &str = "ironkeys-dt-auth-sign";
+const AUTH_SEAL: &str = "ironkeys-dt-auth-seal";
+
+fn per_use_report(alias: &str, r: &android::KeyReport) -> R {
+    ensure(
+        r.user_auth_required,
+        "KeyInfo: user authentication not required",
+    )?;
+    ensure(
+        r.user_auth_types == 3,
+        "KeyInfo: auth types are not BIOMETRIC_STRONG | DEVICE_CREDENTIAL",
+    )?;
+    ensure(
+        r.user_auth_validity_secs == -1,
+        "KeyInfo: validity is not -1 (every use)",
+    )?;
+    ensure(r.per_use, "the report does not say per-use")?;
+    ensure(
+        !r.invalidated_by_biometric_enrollment,
+        "KeyInfo: invalidated by biometric enrollment",
+    )?;
+    Ok(format!(
+        "{alias}: required {}, types {}, validity {}, per-use {}, invalidated-by-enrollment {}, enforced-by-secure-hardware {}, level {}",
+        r.user_auth_required,
+        r.user_auth_types,
+        r.user_auth_validity_secs,
+        r.per_use,
+        r.invalidated_by_biometric_enrollment,
+        r.user_auth_enforced_by_secure_hardware,
+        r.security_level.id()
+    ))
+}
 
 fn auth_create(ks: &Keystore) -> R {
     let preset = AccessPolicy::user_presence();
     let mut notes = Vec::new();
-    for (alias, role) in [(AUTH_AGREE, Role::AgreeP256), (AUTH_SIGN, Role::SignP256)] {
-        let (_, r) = android::create(
-            ks,
-            alias,
-            role,
-            &preset,
-            StrongBox::Prefer,
-            KeystoreValidation::NONE,
-            CustodyPolicy::Any,
-        )
-        .map_err(e("create under user_presence"))?;
-        ensure(
-            r.user_auth_required,
-            "KeyInfo: user authentication not required",
-        )?;
-        ensure(
-            r.user_auth_types == 3,
-            "KeyInfo: auth types are not BIOMETRIC_STRONG | DEVICE_CREDENTIAL",
-        )?;
-        ensure(
-            r.user_auth_validity_secs == 30,
-            "KeyInfo: validity is not 30 s",
-        )?;
-        ensure(
-            !r.invalidated_by_biometric_enrollment,
-            "KeyInfo: invalidated by biometric enrollment",
-        )?;
-        notes.push(format!(
-            "{alias}: required {}, types {}, validity {} s, invalidated-by-enrollment {}, enforced-by-secure-hardware {}, level {}",
-            r.user_auth_required,
-            r.user_auth_types,
-            r.user_auth_validity_secs,
-            r.invalidated_by_biometric_enrollment,
-            r.user_auth_enforced_by_secure_hardware,
-            r.security_level.id()
-        ));
+    let (_, r) = android::create(
+        ks,
+        AUTH_SIGN,
+        Role::SignP256,
+        &preset,
+        StrongBox::Prefer,
+        KeystoreValidation::NONE,
+        CustodyPolicy::Any,
+    )
+    .map_err(e("create signer under user_presence"))?;
+    notes.push(per_use_report(AUTH_SIGN, &r)?);
+    let r = android::create_sealer(
+        ks,
+        AUTH_SEAL,
+        &preset,
+        StrongBox::Prefer,
+        KeystoreValidation::NONE,
+        CustodyPolicy::Any,
+    )
+    .map_err(e("create sealer under user_presence"))?;
+    notes.push(per_use_report(AUTH_SEAL, &r)?);
+    match android::create(
+        ks,
+        AUTH_AGREE,
+        Role::AgreeP256,
+        &preset,
+        StrongBox::Prefer,
+        KeystoreValidation::NONE,
+        CustodyPolicy::Any,
+    ) {
+        Ok((_, r)) if ks.supports_per_use_agreement() => {
+            notes.push(per_use_report(AUTH_AGREE, &r)?)
+        }
+        Ok(_) => return Err("a per-use agreement key was created below 36.1".into()),
+        Err(OpenError::Unsupported(why)) if !ks.supports_per_use_agreement() => {
+            notes.push(format!("{AUTH_AGREE}: refused, {why}"))
+        }
+        Err(other) => return Err(format!("per-use agreement key: {other}")),
     }
     // The stricter policy, for contrast: invalidated by enrollment.
     let strict = AccessPolicy {
@@ -538,7 +891,7 @@ fn auth_create(ks: &Keystore) -> R {
     match android::create(
         ks,
         "ironkeys-dt-auth-strict",
-        Role::AgreeP256,
+        Role::SignP256,
         &strict,
         StrongBox::Never,
         KeystoreValidation::NONE,
@@ -564,47 +917,72 @@ fn auth_create(ks: &Keystore) -> R {
     Ok(notes.join("; "))
 }
 
-fn auth_use(ks: &Keystore) -> R {
-    let key = AndroidKeyAgreement::open(
-        ks,
-        AUTH_AGREE,
-        Role::AgreeP256,
-        KeystoreValidation::NONE,
-        CustodyPolicy::Any,
-    )
-    .map_err(e("open"))?;
-    let (peer, theirs) = p256_peer(key.public_key());
-    let mut ours = [0u8; 32];
-    match key.agree(&peer, &mut ours) {
-        Ok(_) => {
-            ensure(ours == theirs, "shared secret differs")?;
-            Ok("agreement succeeded inside the authentication window".into())
-        }
-        Err(err) => Err(format!("refused ({:?}): {err}", err.kind())),
+fn refused(what: &str, r: Result<usize, ironkeys::Error>) -> Result<String, String> {
+    match r {
+        Err(err) if err.kind() == ErrorKind::ProviderRefused => Ok(format!("{what}: {err}")),
+        Err(err) => Err(format!("{what}: wrong kind {:?}: {err}", err.kind())),
+        Ok(_) => Err(format!(
+            "{what}: a per-use key was used without its own authentication"
+        )),
     }
 }
 
-fn auth_refused(ks: &Keystore) -> R {
-    let key = AndroidKeyAgreement::open(
+/// Every way of using a per-use key without a prompt over that very
+/// operation: refused. Run once before and once after a device unlock: the
+/// unlock is an authentication, and must authorize nothing here.
+fn per_use_refused(ks: &Keystore) -> R {
+    let mut notes = Vec::new();
+    let signer = AndroidSigner::open(
         ks,
-        AUTH_AGREE,
-        Role::AgreeP256,
+        AUTH_SIGN,
+        Role::SignP256,
         KeystoreValidation::NONE,
         CustodyPolicy::Any,
     )
-    .map_err(e("open"))?;
-    let (peer, _) = p256_peer(key.public_key());
-    let mut ours = [0u8; 32];
-    match key.agree(&peer, &mut ours) {
-        Err(err) if err.kind() == ErrorKind::ProviderRefused => {
-            Ok(format!("refused without authentication: {err}"))
-        }
-        Err(err) => Err(format!(
-            "refused with the wrong kind {:?}: {err}",
-            err.kind()
-        )),
-        Ok(_) => Err("an authentication-bound key was used without authentication".into()),
+    .map_err(e("open signer"))?;
+    ensure(signer.report().per_use, "opened signer is not per-use")?;
+    let mut sig = [0u8; 80];
+    notes.push(refused(
+        "plain sign",
+        signer.sign(
+            SignatureAlgorithm::EcdsaP256Sha256,
+            b"x",
+            &mut rng(),
+            &mut sig,
+        ),
+    )?);
+    // This one reaches the Keystore: the refusal is the Keystore's own.
+    let p = signer.prepare().map_err(e("prepare sign"))?;
+    ensure(p.crypto_object().is_some(), "no CryptoObject")?;
+    notes.push(refused(
+        "prepared sign, not authenticated",
+        p.sign(
+            SignatureAlgorithm::EcdsaP256Sha256,
+            b"x",
+            &mut rng(),
+            &mut sig,
+        ),
+    )?);
+    let s = open_sealer(ks, AUTH_SEAL)?;
+    ensure(s.report().per_use, "opened sealer is not per-use")?;
+    notes.push(refused("plain seal", s.seal(b"a", b"x").map(|v| v.len()))?);
+    let prepared = s.prepare_seal().map_err(e("prepare seal"))?;
+    notes.push(refused(
+        "prepared seal, not authenticated",
+        prepared.seal(b"a", b"x").map(|v| v.len()),
+    )?);
+    Ok(notes.join("; "))
+}
+
+fn auth_cleanup(ks: &Keystore) -> R {
+    for a in [AUTH_AGREE, AUTH_SIGN, AUTH_SEAL, "ironkeys-dt-auth-strict"] {
+        android::delete(ks, a).map_err(e("delete"))?;
     }
+    ensure(
+        android::report(ks, AUTH_SIGN, Role::SignP256).is_err(),
+        "a deleted key still reports",
+    )?;
+    Ok("deleted the authentication keys".into())
 }
 
 /// The JNI entry point `IkDeviceTest.run(Object context, int phase)`.
@@ -664,6 +1042,17 @@ pub unsafe extern "C" fn Java_IkDeviceTest_run(
                 native_curve25519(&ks),
             );
             run.check("StrongBox required", require_strongbox(&ks));
+            run.check("AES-256-GCM sealer in the Keystore", aes_sealer(&ks));
+            run.check("sealer custody and declarations", sealer_policy(&ks));
+            run.check("prepared operations are one-shot", prepared_operations(&ks));
+            run.check(
+                "sealed (scheme 2) Ed25519 and X25519 identities",
+                sealed_identities(&ks),
+            );
+            run.check(
+                "per-use agreement needs Android 16 QPR2",
+                per_use_agreement_gate(&ks),
+            );
             run.check(
                 "cleanup",
                 cleanup(
@@ -674,19 +1063,25 @@ pub unsafe extern "C" fn Java_IkDeviceTest_run(
                         "ironkeys-dt-ed25519",
                         "ironkeys-dt-x25519",
                         "ironkeys-dt-hw",
+                        SEAL,
+                        SEAL_HW,
+                        "ironkeys-dt-gate",
                     ],
                 ),
             );
         }
         1 => {
-            run.check("user_presence preset KeyInfo", auth_create(&ks));
-            run.check("use without authentication is refused", auth_refused(&ks));
+            run.check("user_presence preset KeyInfo (every use)", auth_create(&ks));
+            run.check(
+                "per-use keys refuse use without their own prompt",
+                per_use_refused(&ks),
+            );
         }
-        2 => run.check("use within the authentication window", auth_use(&ks)),
-        3 => run.check(
-            "cleanup",
-            cleanup(&ks, &[AUTH_AGREE, AUTH_SIGN, "ironkeys-dt-auth-strict"]),
+        2 => run.check(
+            "a device unlock authorizes no per-use operation",
+            per_use_refused(&ks),
         ),
+        3 => run.check("cleanup", auth_cleanup(&ks)),
         _ => run.check("phase", Err("unknown phase".into())),
     }
     run.failures
