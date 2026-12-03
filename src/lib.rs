@@ -211,6 +211,20 @@ pub enum ProviderKind {
     WindowsCng,
     /// AWS Key Management Service.
     AwsKms,
+    /// A P-256 key generated in an Apple Secure Enclave, through the
+    /// Keychain. Its private operations run in the Enclave.
+    AppleSecureEnclave,
+    /// A key held by the Apple Keychain in software, outside the Secure
+    /// Enclave. Its private operations run in this process's address space,
+    /// in Security.framework.
+    AppleKeychain,
+    /// A key in the Android Keystore whose `KeyInfo` reports a trusted
+    /// execution environment, StrongBox, or unknown secure hardware.
+    AndroidKeystore,
+    /// A key in the Android Keystore whose `KeyInfo` reports software (or an
+    /// unknown security level). Keystore never returns it to the app, but it
+    /// is not held by hardware.
+    AndroidKeystoreSoftware,
 }
 
 impl ProviderKind {
@@ -221,6 +235,10 @@ impl ProviderKind {
         Self::Tpm2,
         Self::WindowsCng,
         Self::AwsKms,
+        Self::AppleSecureEnclave,
+        Self::AppleKeychain,
+        Self::AndroidKeystore,
+        Self::AndroidKeystoreSoftware,
     ];
 
     /// Stable identifier used in every serialized form.
@@ -231,6 +249,10 @@ impl ProviderKind {
             Self::Tpm2 => "tpm2",
             Self::WindowsCng => "windows-cng",
             Self::AwsKms => "aws-kms",
+            Self::AppleSecureEnclave => "apple-secure-enclave",
+            Self::AppleKeychain => "apple-keychain",
+            Self::AndroidKeystore => "android-keystore",
+            Self::AndroidKeystoreSoftware => "android-keystore-software",
         }
     }
 
@@ -242,8 +264,14 @@ impl ProviderKind {
     /// Where keys of this kind live.
     pub const fn custody(self) -> Custody {
         match self {
-            Self::Software => Custody::Software,
-            Self::Pkcs11 | Self::Tpm2 | Self::WindowsCng => Custody::Hardware,
+            Self::Software | Self::AppleKeychain | Self::AndroidKeystoreSoftware => {
+                Custody::Software
+            }
+            Self::Pkcs11
+            | Self::Tpm2
+            | Self::WindowsCng
+            | Self::AppleSecureEnclave
+            | Self::AndroidKeystore => Custody::Hardware,
             Self::AwsKms => Custody::Service,
         }
     }
@@ -307,12 +335,13 @@ pub struct Provider {
 
 impl Provider {
     /// A provider of `kind` with that kind's usual properties and no declared
-    /// validation: software keys are exportable, device and service keys are
-    /// not.
+    /// validation: in-process software keys and Apple Keychain keys outside
+    /// the Secure Enclave are exportable; device and service keys, and Android
+    /// Keystore keys at any security level, are not.
     pub const fn new(kind: ProviderKind) -> Self {
         Self {
             kind,
-            exportable: matches!(kind, ProviderKind::Software),
+            exportable: matches!(kind, ProviderKind::Software | ProviderKind::AppleKeychain),
             validation: Validation::None,
         }
     }
@@ -407,6 +436,8 @@ mod tests {
             ProviderKind::Pkcs11,
             ProviderKind::Tpm2,
             ProviderKind::WindowsCng,
+            ProviderKind::AppleSecureEnclave,
+            ProviderKind::AndroidKeystore,
         ] {
             let provider = Provider::new(kind);
             assert!(!provider.exportable);
@@ -417,6 +448,19 @@ mod tests {
             Provider::new(ProviderKind::AwsKms).custody(),
             Custody::Service
         );
+        // Keys outside the Enclave, or below TEE, are not hardware.
+        let keychain = Provider::new(ProviderKind::AppleKeychain);
+        assert_eq!(keychain.custody(), Custody::Software);
+        assert!(keychain.exportable);
+        let soft = Provider::new(ProviderKind::AndroidKeystoreSoftware);
+        assert_eq!(soft.custody(), Custody::Software);
+        assert!(!soft.exportable);
+        assert!(!CustodyPolicy::Hardware.permits(&keychain));
+        assert!(!CustodyPolicy::NonExportable.permits(&keychain));
+        assert!(!CustodyPolicy::Hardware.permits(&soft));
+        assert!(CustodyPolicy::NonExportable.permits(&soft));
+        assert!(CustodyPolicy::Hardware.permits(&Provider::new(ProviderKind::AppleSecureEnclave)));
+        assert!(CustodyPolicy::Hardware.permits(&Provider::new(ProviderKind::AndroidKeystore)));
     }
 
     #[test]
