@@ -1,0 +1,11 @@
+[package]
+name = "ironkeys-apple"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+license = "AGPL-3.0-or-later"
+description = "Minimal hand-declared Security.framework boundary to the Keychain and Secure Enclave for IronKeys"
+repository = "https://github.com/nervosys/IronKeys"
+readme = "README.md"
+keywords = ["cryptography", "ironsecurity", "keychain", "secure-enclave"]
+categories = ["cryptography"]

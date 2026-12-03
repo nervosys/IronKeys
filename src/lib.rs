@@ -27,6 +27,10 @@
 pub use ic_core::sig::{Custody, SignatureAlgorithm, Signer};
 pub use ic_core::{Error, ErrorKind, Result};
 
+#[cfg(feature = "apple")]
+pub mod access;
+#[cfg(all(feature = "apple", target_vendor = "apple"))]
+pub mod apple;
 #[cfg(all(feature = "cng", windows))]
 pub mod cng;
 pub mod inventory;

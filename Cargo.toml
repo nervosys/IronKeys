@@ -16,6 +16,7 @@ members = [
     "crates/ironkeys-cng",
     "crates/ironkeys-tpm2",
     "crates/ironkeys-kms",
+    "crates/ironkeys-apple",
 ]
 
 [dependencies]
@@ -50,6 +51,11 @@ ic-cipher = { version = ">=0.4.0, <0.5", optional = true }
 # Provider.
 [target.'cfg(windows)'.dependencies]
 ironkeys-cng = { path = "crates/ironkeys-cng", version = "0.2.0", optional = true }
+
+# The Apple provider: the native boundary to Security.framework (Keychain and
+# Secure Enclave). Builds nothing on other systems.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+ironkeys-apple = { path = "crates/ironkeys-apple", version = "0.2.0", optional = true }
 
 # The software provider's tests build a key and verify what it signs.
 [dev-dependencies]
@@ -90,7 +96,7 @@ wrapped = [
 ]
 # The Apple provider: P-256 keys in the Secure Enclave or Keychain through
 # Security.framework. Builds nothing but the shared parts on other systems.
-apple = ["wrapped"]
+apple = ["wrapped", "dep:ironkeys-apple"]
 # The Android provider: keys in the Android Keystore through JNI. Builds
 # nothing but the shared parts on other systems.
 android = ["wrapped"]

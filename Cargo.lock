@@ -361,11 +361,16 @@ dependencies = [
  "ic-ontology 0.4.0",
  "ic-pkix 0.4.0",
  "ic-sig 0.4.0",
+ "ironkeys-apple",
  "ironkeys-cng",
  "ironkeys-kms",
  "ironkeys-pkcs11",
  "ironkeys-tpm2",
 ]
+
+[[package]]
+name = "ironkeys-apple"
+version = "0.2.0"
 
 [[package]]
 name = "ironkeys-cng"
