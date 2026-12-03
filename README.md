@@ -106,9 +106,20 @@ maintained here now.
 - The Android provider has no symmetric "seal with a hardware AES key"
   operation; a database key is wrapped by the consumer with IronCrypto over a
   `KeyAgreement`. See `docs/DESIGN.md`.
-- Apple keys under user presence or biometry ask on every private-key
-  operation; reusing one authentication for several operations needs an
-  `LAContext`, which this provider does not pass.
+- IronKeys never shows a prompt. On Android the app shows `BiometricPrompt`
+  (`BIOMETRIC_STRONG | DEVICE_CREDENTIAL`) itself before using a key made
+  under `AccessPolicy::user_presence()`, and uses the key within the
+  policy's validity window. On Apple platforms the system shows the prompt
+  on every private-key operation; reusing one authentication for several
+  operations needs an `LAContext`, which this provider does not pass.
+- The Android provider takes the process's `JavaVM` and a `Context` from
+  the app's runtime (`ndk-context`, or `android-activity`'s `AndroidApp`);
+  it depends on neither crate and on no app framework.
+- A declared validation is tied to a module. An Android key carries only
+  the declaration made for the security level its `KeyInfo` reports
+  (`KeystoreValidation`), so a StrongBox declaration does not follow a key
+  that fell back to the TEE, and a software-level key carries none. An Apple
+  key carries the Secure Enclave declaration only if it is in the Enclave.
 - Wrapped identities (`wrapped`) are software keys. Their seed is in this
   process's memory for each operation, and on Android the Keystore's shared
   secret passes through a Java `byte[]` that is overwritten after use but

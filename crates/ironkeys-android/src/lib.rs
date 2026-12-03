@@ -112,7 +112,8 @@ impl Vm {
     /// # Safety
     ///
     /// `raw` must be the `JavaVM*` of this process (from `JNI_OnLoad`,
-    /// `JNIEnv::GetJavaVM`, or `ndk_context::android_context().vm()`). An
+    /// `JNIEnv::GetJavaVM`, `ndk_context::android_context().vm()`, or
+    /// `android-activity`'s `AndroidApp::vm_as_ptr()`). An
     /// Android app's VM lives until the process ends, so the pointer stays
     /// valid for as long as this value does.
     pub unsafe fn from_raw(raw: *mut c_void) -> Result<Self> {
@@ -236,8 +237,9 @@ impl GlobalRef {
     ///
     /// `context` must be a live local or global reference to an
     /// `android.content.Context` that is valid on this thread. A global
-    /// reference, such as the one `ndk_context` holds, is valid on every
-    /// thread. `context` itself is not retained.
+    /// reference, such as the one `ndk_context` holds or
+    /// `android-activity`'s `AndroidApp::activity_as_ptr()` returns, is valid
+    /// on every thread. `context` itself is not retained.
     pub unsafe fn application_context(vm: &Vm, context: *mut c_void) -> Result<Self> {
         let env = vm.attach()?;
         // SAFETY: forwarded from the caller.

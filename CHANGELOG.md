@@ -13,7 +13,14 @@
   - `ironkeys::android` (feature `android`) and `crates/ironkeys-android`
     0.2.0: non-exportable P-256 keys (API 30+), and native Ed25519 and
     X25519 keys (API 33+), in the Android Keystore through hand-declared
-    JNI, with custody read from each key's `KeyInfo`.
+    JNI, with custody read from each key's `KeyInfo`. The app passes the
+    process's `JavaVM` and a `Context` from its runtime (`ndk-context` or
+    `android-activity`'s `AndroidApp`), and shows `BiometricPrompt` itself
+    for a key that requires user authentication. An operator's declared
+    validation is given per module (`KeystoreValidation`: StrongBox, TEE)
+    and attached only to a key whose reported level matches; a software or
+    unknown-level key never carries one. On Apple platforms the declaration
+    is about the Secure Enclave and never attaches to a Keychain key.
     **Android: compile-only, never run.** Built for `x86_64-linux-android`
     and `aarch64-linux-android`; the emulator test
     (`scripts/test-android-emulator.sh`) is built and has not been run. No

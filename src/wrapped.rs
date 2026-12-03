@@ -3,8 +3,8 @@
 //! The Secure Enclave and StrongBox hold P-256 keys only. An Ed25519 or X25519
 //! identity key therefore lives in software, and this module keeps it at rest
 //! as a 32-byte seed sealed to a P-256 key-agreement key the platform holds
-//! (an Enclave key from [`crate::apple`], a Keystore key from
-//! [`crate::android`], or any [`KeyAgreement`] over P-256).
+//! (an Enclave key from `crate::apple`, a Keystore key from
+//! `crate::android`, or any [`KeyAgreement`] over P-256).
 //!
 //! # Custody
 //!

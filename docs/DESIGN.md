@@ -115,7 +115,14 @@ signing.
      StrongBox or unknown-secure is `android-keystore` (hardware); software
      or unknown is `android-keystore-software` (software, non-exportable).
      `create` prefers StrongBox and reports a fallback; it deletes a new key
-     whose level the host's policy refuses. Built for
+     whose level the host's policy refuses. The operator's declared
+     validation is per module (`declared::KeystoreValidation`, StrongBox and
+     TEE) and follows the level `KeyInfo` reports, on create and on open: a
+     StrongBox declaration does not follow a key that fell back to the TEE,
+     and a software, unknown or unknown-secure key carries none. The Apple
+     provider attaches its declaration only to a key in the Secure Enclave.
+     IronKeys shows no prompt: the app shows `BiometricPrompt`, and passes
+     the `JavaVM` and `Context` from `ndk-context` or `android-activity`. Built for
      `x86_64-linux-android` and `aarch64-linux-android`; never run. The
      emulator test, `scripts/test-android-emulator.sh`, is built and has not
      been run: no emulator run, no physical device, no TEE or StrongBox key,
