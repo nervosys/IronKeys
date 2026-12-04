@@ -404,11 +404,42 @@ cryptography", and urges industry and government to "expeditiously upgrade".
 It adds no new obligations that this project knows of.
 [Joint statement](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662453/joint-statement-from-oncd-nsa-and-cisa-on-recent-advances-in-cryptographic-and/)
 NSA also published a companion Cybersecurity Advisory, "Immediate Actions to
-Push Toward Post-Quantum". This project has not read it, and attributes no
-requirement to it.
+Push Toward Post-Quantum", PP-26-4956, December 2026, Ver 1.0
+([PDF](https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF),
+SHA-256 `5a77407358a0a585ac3821895e3aeba12503cc3f55a0ee152f4c0d1ebbce786a`,
+the copy the owner supplied on 2026-12-03). It orders six actions. The table
+below maps each to what IronKeys does and what stays with the operator. It
+describes a library, not a system: nothing here has been assessed against the
+advisory, and IronKeys does not claim to meet it. The advisory's own
+disclaimer applies: "this guidance shall not be used for advertising or
+product endorsement purposes."
 
-<!-- TODO(advisory-csa): map the companion advisory's specific actions to the
-     inventory below once the owner supplies the PDF. -->
+| CSA action | What IronKeys does | What is the operator's |
+| --- | --- | --- |
+| 1. "Inventory where cryptography is currently used" | `ironkeys::inventory` reports each opened key's algorithm, role, custody class and `QuantumExposure` (below). The action asks for "particularly checking for algorithms not approved in CNSA 2.0 or CNSA 1.0 (e.g., DSA, elliptic curves other than P-384 or P-521 for ECDH or ECDSA, EdDSA, ...)". IronKeys' device, CNG and KMS keys are P-384 (CNSA 1.0, Table II). The Apple and Android providers' P-256 keys, including the Secure Enclave key, the Android Keystore's Ed25519 and X25519 keys, and the wrapped Ed25519 and X25519 identities are in neither table: they are quantum-vulnerable and non-CNSA. | The system inventory: which products hold which keys, their owners, "make/model/patch level", and which systems need long-term protection. IronKeys sees only keys a caller has opened. |
+| 2. "Move TLS services to TLS 1.3 with approved crypto profiles" | IronKeys runs no TLS service. Its one TLS client, to AWS KMS, is TLS 1.3 through IronSocketLayer, offering SecP384r1MLKEM1024 (ML-KEM-1024 with P-384) first, then X25519MLKEM768, then classical groups only for an endpoint with no hybrid, with AES-256-GCM first and no AES-128. With `IRONKEYS_KMS_FIPS=1` it offers SecP384r1MLKEM1024, then P-384, AES-256-GCM only (KEY-5, done). `last_transport()` reports each session, flagging one that is not quantum-safe. In us-east-1 on 2026-12-03 the FIPS endpoint negotiated SecP384r1MLKEM1024 and the regular endpoint X25519MLKEM768. | The KMS endpoint and every TLS service in the system. |
+| 3. "Stand up PQC Certificate Authorities and roots of trust" | Nothing: IronKeys runs no CA. It holds the keys a CA signs with, and a root's key in a PKCS#11 HSM, TPM, CNG or KMS is P-384, the base size the action names for roots. No provider but the software one holds an ML-DSA key today. | Standing up the CA and its roots, with IronPKI or another CA. |
+| 4. "Replace or reconfigure certificates, PKI, and code signing" | The software provider can hold ML-DSA-87, the composite ML-DSA signatures and SLH-DSA in memory; the device providers sign with P-384 only. **Planned, not built (owner decision D6):** IronKeys is to be the stack's firmware and code-signing point, signing with stateful LMS/HSS in an HSM that keeps the one-time-key state (PKCS#11 3.2's HSS mechanism; KEY-3). Today IronKeys has no stateful signer and IronCrypto verifies HSS/LMS only. | Re-signing software and firmware, reissuing certificates, retiring old chains, and tracking "which teams own each certificate or signing process". |
+| 5. "Update and upgrade software and firmware to enable PQC" | The KMS client offers ML-DSA-65 signing outside the `Signer` interface; ML-DSA-65 is not in Table I, which names ML-DSA-87. Exposing ML-DSA-87 as a `Signer` (KEY-1) and PKCS#11 ML-DSA (KEY-2) are planned. IronKeys has no exclusive CNSA profile of its own and does not restrict algorithms to one: the host's `CustodyPolicy` limits where keys may live, and the caller chooses the algorithms. | Updating HSM, TPM and phone firmware, and choosing keys and policies that use only the approved profile. |
+| 6. "Triage non-upgradable systems and add live detection for residual weak cryptography" | The inventory's `Vulnerable` class marks the keys a mitigation plan must cover. IronKeys does no traffic detection. | Mitigation plans, isolation and live detection. Devices that offer only P-256 (Secure Enclave, most Keystores) belong in the plan. |
+
+Against the advisory's appendix:
+
+- **Table I (CNSA 2.0).** No IronKeys device provider holds ML-KEM-1024 or
+  ML-DSA-87 keys yet; only the software provider can hold ML-DSA-87. For the
+  row "Leighton-Micali Signature (LMS) & Xtended Merkle Signature Scheme
+  (XMSS)", "Asymmetric algorithm for digitally signing firmware and software",
+  IronKeys is the planned signing point (D6, KEY-3): HSS/LMS keys held in an
+  HSM that keeps their state. It is not built. Under the stack's rule, a
+  national-security signature is ML-DSA-87 together with ECDSA P-384, never
+  ML-DSA alone.
+- **Table II (CNSA 1.0).** The PKCS#11, TPM 2.0, CNG and KMS keys are ECDSA
+  and ECDH on P-384. The mobile providers' P-256 keys, and Ed25519 and X25519,
+  are not in the table.
+
+Neither IronKeys nor IronCrypto is CMVP validated. A device may perform the
+private-key operation in a validated module, which IronKeys cannot establish.
+KEY-1 to KEY-5 are the stack's advisory work items of 2026-12-03.
 
 These are NSS requirements. IronKeys is not an NSS and nothing here says a
 deployment meets them. The inventory is the part of them that custody can
@@ -490,6 +521,64 @@ changes.
 
 IronWall and IronFortress consume the IronSecurity stack. They are not
 members of it.
+
+### Sources
+
+The advisories and research this section maps or describes. IronKeys quotes
+only the verified texts; the rest is described. Mapping a source here is not a
+claim that IronKeys, or a deployment, meets it.
+
+1. NSA, press release, 2026-12-02: "NSA Advises Immediate Transition to
+   Post-Quantum Cryptography to Protect National Security Systems".
+   <https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/>
+2. ONCD, NSA and CISA, joint statement (NSA-hosted), 2026-12-02: "Joint
+   Statement from ONCD, NSA, and CISA on Recent Advances in Cryptographic and
+   Cybersecurity Capabilities".
+   <https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662453/joint-statement-from-oncd-nsa-and-cisa-on-recent-advances-in-cryptographic-and/>
+3. ONCD, NSA and CISA, the same joint statement (CISA-hosted), 2026-12-02:
+   "Joint Statement on Recent Advances in Cryptographic and Cybersecurity
+   Capabilities", subtitled "Importance of Coordination Across Industries to
+   Protect our Digital Infrastructure and the American People". It cites
+   Executive Order 14412, "Securing the Nation Against Advanced Cryptographic
+   Attacks".
+   <https://www.cisa.gov/news-events/news/joint-statement-recent-advances-cryptographic-and-cybersecurity-capabilities>
+4. NSA, Cybersecurity Advisory PP-26-4956, December 2026, Ver 1.0:
+   "Immediate Actions to Push Toward Post-Quantum". PDF SHA-256
+   `5a77407358a0a585ac3821895e3aeba12503cc3f55a0ee152f4c0d1ebbce786a`; mapped
+   action by action above.
+   <https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF>
+5. CISA, alert, 2026-11-30: "Defending Against Malicious Use of Agentic
+   Offensive Frameworks". Operational; see "Operational controls" above.
+   <https://www.cisa.gov/news-events/alerts/2026/11/30/defending-against-malicious-use-agentic-offensive-frameworks>
+6. CISA, the U.S. Army and federal partners, 2026-12-02: "Defense Critical
+   Infrastructure Community Coordination Guide". It describes coordination
+   between military installations and the utilities, commercial partners and
+   local governments that supply them, and says nothing about cryptography.
+   It is organisational and the operator's; IronKeys can at most supply
+   inputs to it, such as its key inventory.
+   <https://www.cisa.gov/resources-tools/resources/defense-critical-infrastructure-community-coordination-guide>
+7. Anthropic, `formal-math` repository, `lattices/` (README and four papers),
+   pinned at commit `487d559`; see `SECURITY.md`. Its README: "The results
+   are asymptotic, and the algorithms are not practical for the parameter
+   sets of ML-KEM and ML-DSA." The papers:
+   [README](https://github.com/anthropics/formal-math/blob/487d55985d80f85f6b749248c513ec43eae38336/lattices/README.md).
+   1. "Galactic quasi-polynomial quantum algorithms for integral and module
+      lattices"
+      ([PDF](https://github.com/anthropics/formal-math/blob/487d55985d80f85f6b749248c513ec43eae38336/lattices/papers/01-quasi-polynomial-quantum-algorithms.pdf)).
+   2. "Approximate search SVP reduces to SIS and SIVP and, quantumly, to LWE
+      and GapSVP"
+      ([PDF](https://github.com/anthropics/formal-math/blob/487d55985d80f85f6b749248c513ec43eae38336/lattices/papers/02-search-svp-to-sis-and-lwe.pdf)).
+   3. "A converse of the dual attack, and a quantum equivalence of SIVP and
+      LWE at small noise rates"
+      ([PDF](https://github.com/anthropics/formal-math/blob/487d55985d80f85f6b749248c513ec43eae38336/lattices/papers/03-converse-of-the-dual-attack.pdf)).
+   4. "Public-key encryption from GapSVP within Õ(n), classically: an
+      adaptive reduction to decision LWE in dimension kn with exponential
+      modulus"
+      ([PDF](https://github.com/anthropics/formal-math/blob/487d55985d80f85f6b749248c513ec43eae38336/lattices/papers/04-pke-from-gapsvp-classical.pdf)).
+8. Cryptography Incident Review Group, 2026-11-30: "Initial Assessment of
+   Anthropic's Findings on Lattice Cryptography".
+   <https://cirg.org/statements/1/>
+   ([archived](https://web.archive.org/web/20261130231515/https://cirg.org/statements/1/))
 
 ## What stays in IronPrivacyGuard
 
