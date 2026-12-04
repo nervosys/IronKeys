@@ -19,10 +19,14 @@ and passes back on open; every sealed value carries a reference derived from
 both (`docs/DESIGN.md` in `ironkeys`, "Replacing a sealer key under the same
 alias").
 
-**Status: compile-only.** Built for `x86_64-linux-android` and
-`aarch64-linux-android` and never run. `device-test/`, run on an emulator by
-`ironkeys`' `scripts/test-android-emulator.sh`, is built and has not been
-run. No physical device; StrongBox not exercised.
+**Status: emulators only.** Built for `x86_64-linux-android` and
+`aarch64-linux-android`. `device-test/`, run by `ironkeys`'
+`scripts/test-android-emulator.sh`, passed on Android 16 and Android 16 QPR2
+x86_64 emulators, including the per-use authentication phases, which run in
+an installed app (`device-test/app`) because creating an
+authentication-bound key needs Gatekeeper. Those emulators' Keystore is
+software: no TEE or StrongBox key, no physical device, and no `aarch64`
+run.
 
 AGPL-3.0-or-later, with a commercial licence available from NERVOSYS
 (licensing@nervosys.ai).

@@ -109,7 +109,7 @@ signing.
      exercised there); iOS type-checked only; the device test
      (`tests/apple.rs`) needs a Mac with `IRONKEYS_TEST_APPLE=1` and has not
      been run.
-   - **Android (compile-only, never run).** `android::Keystore`,
+   - **Android (emulators only, software Keystore).** `android::Keystore`,
      `AndroidSigner`, `AndroidKeyAgreement`, `android::create`, `report` and
      `delete`, over `ironkeys-android`'s hand-declared JNI. P-256 signing (API
      30+) and agreement (API 31+), and native Ed25519 and X25519 (API 33+).
@@ -129,10 +129,12 @@ signing.
      AES-256-GCM key (`create_sealer`, `AndroidSealer`) implements
      `SymmetricSealer`. The app passes
      the `JavaVM` and `Context` from `ndk-context` or `android-activity`. Built for
-     `x86_64-linux-android` and `aarch64-linux-android`; never run. The
-     emulator test, `scripts/test-android-emulator.sh`, is built and has not
-     been run: no emulator run, no physical device, no TEE or StrongBox key,
-     and no biometric enrollment change.
+     `x86_64-linux-android` and `aarch64-linux-android`. The emulator test,
+     `scripts/test-android-emulator.sh`, passed on Android 16 and Android 16
+     QPR2 x86_64 emulators (2026-12-03), with the per-use phases run in an
+     installed app: every key there was software-level. No physical device,
+     no TEE or StrongBox key, no answered prompt, no biometric enrollment
+     change, and no `aarch64` run.
    - **Wrapped identities (software custody).** `wrapped::WrappedSigner`
      (Ed25519) and `WrappedAgreement` (X25519) keep a 32-byte seed sealed to
      a P-256 `KeyAgreement` (scheme 1: an Enclave key) or by a

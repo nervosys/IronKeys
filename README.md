@@ -10,8 +10,9 @@ with keys in a token (tested against SoftHSM), and the TPM 2.0 provider with
 keys wrapped by a TPM (tested against swtpm). The AWS KMS provider signs and
 agrees with keys in KMS (tested against a mock KMS on loopback, and once
 against AWS KMS in us-east-1). The Windows CNG provider signs and agrees with keys persisted in the
-machine's TPM (tested against one Windows TPM). The Android provider over
-the Android Keystore has been compiled for its targets and never run. The
+machine's TPM (tested against one Windows TPM). The Android provider signs,
+agrees and seals with keys in the Android Keystore (tested on Android 16 and
+16 QPR2 emulators, whose Keystore is software; no physical device). The
 Apple provider over the Secure Enclave and Keychain is built, linked and
 unit-tested on macOS in CI, with no Keychain or Secure Enclave operation
 exercised; iOS is type-checked only. IronPrivacyGuard depends on
@@ -110,14 +111,23 @@ maintained here now.
   exercised there); iOS is type-checked only; the device test,
   `tests/apple.rs`, needs a Mac with `IRONKEYS_TEST_APPLE=1` (and a signed
   binary with a keychain access group) and has not been run.
-- **Android: compile-only, never run; no emulator run, no physical
-  device.** The Android provider has been built for `x86_64-linux-android`
-  and `aarch64-linux-android`. Its device test
-  (`crates/ironkeys-android/device-test`, run by
-  `scripts/test-android-emulator.sh` on an emulator) is built and has not
-  been run. TEE and StrongBox keys, the StrongBox fallback, the
-  user-presence `KeyInfo` flags and biometric enrollment changes are
-  untested. API levels below 30 are refused.
+- **Android: emulators only, software Keystore; no physical device.** The
+  device test (`crates/ironkeys-android/device-test`, run by
+  `scripts/test-android-emulator.sh`) passed on 2026-12-03 on two x86_64
+  emulators: Android 16 (SDK_INT_FULL 3600000) and Android 16 QPR2
+  (3600001). It covers P-256 signing and agreement, native Ed25519 and
+  X25519, the AES-256-GCM sealer, wrapped and sealed identities, custody
+  from `KeyInfo`, StrongBox `Require` refused without StrongBox, and the
+  one-shot prepared operations, both under `app_process` and in an
+  installed app. With `IRONKEYS_TEST_ANDROID_AUTH=1` it also creates keys
+  under `AccessPolicy::user_presence()` and checks that no use without a
+  prompt over that operation succeeds, before and after a PIN unlock (on
+  16 QPR2 including a per-use agreement key). Every key there was
+  software-level, so TEE and StrongBox keys and the StrongBox fallback to
+  the TEE are untested, as are a prompt actually answered (a person must
+  answer `BiometricPrompt`) and biometric enrollment changes. Built also
+  for `aarch64-linux-android`, which has not run. API levels below 30 are
+  refused.
 - There is no Apple `SymmetricSealer`: the Secure Enclave holds P-256 keys
   only, not AES keys.
 - IronKeys never shows a prompt. `AccessPolicy::user_presence()` asks on
@@ -186,7 +196,8 @@ cargo test --locked --workspace --no-default-features
 python scripts/check-first-party-only.py --all-features
 bash scripts/test-softhsm.sh        # PKCS#11 provider against SoftHSM (Linux)
 bash scripts/test-swtpm.sh          # TPM 2.0 provider against swtpm (Linux)
-bash scripts/test-android-emulator.sh   # Android provider on a running emulator
+bash scripts/test-android-emulator.sh   # Android provider on a running emulator (ANDROID_SERIAL picks it)
+IRONKEYS_TEST_ANDROID_AUTH=1 bash scripts/test-android-emulator.sh   # also the per-use phases; sets a PIN, test emulators only
 cargo check --target aarch64-apple-ios --features apple --tests   # Apple provider, type-check
 ```
 
