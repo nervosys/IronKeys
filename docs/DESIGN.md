@@ -133,8 +133,9 @@ signing.
      `scripts/test-android-emulator.sh`, passed on Android 16 and Android 16
      QPR2 x86_64 emulators (2026-12-03), with the per-use phases run in an
      installed app: every key there was software-level. No physical device,
-     no TEE or StrongBox key, no answered prompt, no biometric enrollment
-     change, and no `aarch64` run.
+     no TEE or StrongBox key, no answered prompt, and no biometric
+     enrollment change. The `aarch64` build passed on the 36.1 emulator
+     under ARM translation (`libndk_translation`), not on an arm64 CPU.
    - **Wrapped identities (software custody).** `wrapped::WrappedSigner`
      (Ed25519) and `WrappedAgreement` (X25519) keep a 32-byte seed sealed to
      a P-256 `KeyAgreement` (scheme 1: an Enclave key) or by a

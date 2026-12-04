@@ -25,7 +25,13 @@
 # script builds the APK with the SDK's aapt2, d8, zipalign and apksigner,
 # signs it with ~/.android/debug.keystore (or a throwaway key it makes with
 # the JDK's keytool), runs the no-authentication checks in it as well, and
-# uninstalls it at the end. Python 3 packs the APK. The success path needs a
+# uninstalls it at the end. Python 3 packs the APK.
+#
+# IRONKEYS_ANDROID_TARGET picks the Rust target. A library for another ABI
+# than the device's (aarch64-linux-android on an x86_64 emulator) cannot run
+# under app_process, so the script runs the no-authentication checks in the
+# app instead, where an image with ARM translation (libndk_translation)
+# runs it translated. The success path needs a
 # person to answer a BiometricPrompt over the operation's CryptoObject, so it
 # is not run here.
 set -euo pipefail
@@ -55,7 +61,10 @@ auth="${IRONKEYS_TEST_ANDROID_AUTH:-0}"
 
 cd "$root/crates/ironkeys-android/device-test"
 cargo build --target "$target"
-lib="${CARGO_TARGET_DIR:-target}/$target/debug/libironkeys_device_test.so"
+# Ask cargo where it builds: a target-dir in a cargo config moves it.
+target_dir="$(cargo metadata --format-version 1 --no-deps |
+    sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' | sed 's/\\\\/\//g')"
+lib="$target_dir/$target/debug/libironkeys_device_test.so"
 javac --release 11 -d "$work/classes" java/IkDeviceTest.java
 if [[ "$d8" == *.bat ]]; then
     (cd "$work" && cmd //c "$(cygpath -w "$d8") --release --min-api 30 --output $(cygpath -w "$work") $(cygpath -w "$work/classes/IkDeviceTest.class")")
@@ -78,21 +87,32 @@ run() {
     adb_ shell "IRONKEYS_DT_STATE=$dir CLASSPATH=$dir/classes.dex app_process / IkDeviceTest $dir/libironkeys_device_test.so $1"
 }
 
+case "$target" in
+    x86_64-*) abi=x86_64 ;;
+    aarch64-*) abi=arm64-v8a ;;
+    armv7-*) abi=armeabi-v7a ;;
+    i686-*) abi=x86 ;;
+    *) echo "no ABI for $target" >&2; exit 2 ;;
+esac
+device_abi="$(adb_ shell getprop ro.product.cpu.abi | tr -d '\r')"
 echo "device: $(adb_ shell getprop ro.product.model) / Android $(adb_ shell getprop ro.build.version.release) / SDK $(adb_ shell getprop ro.build.version.sdk) / $(adb_ shell getprop ro.build.fingerprint)"
+echo "library: $abi, device: $device_abi"
 status=0
-run all || status=1
+use_app="$auth"
+if [ "$abi" = "$device_abi" ]; then
+    run all || status=1
+else
+    # app_process is the device's own ABI and cannot load this library. An
+    # app can, if the image translates it (x86_64 emulator images run arm64
+    # apps through libndk_translation): run the checks there instead.
+    echo "SKIP app_process: it cannot load the $abi library on this $device_abi device; running the checks in the app"
+    use_app=1
+fi
 
-if [ "$auth" = 1 ]; then
+if [ "$use_app" = 1 ]; then
     pkg=ai.nervosys.ironkeys.devicetest
     app="$root/crates/ironkeys-android/device-test/app"
     platform="$(ls -d "$sdk"/platforms/android-* | sort -V | tail -1)/android.jar"
-    case "$target" in
-        x86_64-*) abi=x86_64 ;;
-        aarch64-*) abi=arm64-v8a ;;
-        armv7-*) abi=armeabi-v7a ;;
-        i686-*) abi=x86 ;;
-        *) echo "no ABI for $target" >&2; exit 2 ;;
-    esac
     tool() { if [ -e "$build_tools/$1.exe" ]; then echo "$build_tools/$1.exe"; elif [ -e "$build_tools/$1.bat" ]; then echo "$build_tools/$1.bat"; else echo "$build_tools/$1"; fi; }
     # The first Python that runs: on Windows "python3" may be the Store stub.
     py=""
@@ -163,6 +183,9 @@ with zipfile.ZipFile(sys.argv[1], "a", zipfile.ZIP_DEFLATED) as z:
 
     echo "app: $pkg (installed, debuggable, test signing key)"
     app_run all || status=1
+fi
+
+if [ "$auth" = 1 ]; then
     adb_ shell locksettings set-pin 1234 >/dev/null
     app_run auth-create || status=1
     # Lock, wake and unlock with the PIN: the unlock is a device-credential
@@ -179,8 +202,8 @@ with zipfile.ZipFile(sys.argv[1], "a", zipfile.ZIP_DEFLATED) as z:
     app_run auth-use || status=1
     app_run auth-cleanup || status=1
     adb_ shell locksettings clear --old 1234 >/dev/null
-    adb_ uninstall "$pkg" >/dev/null
 fi
+if [ "$use_app" = 1 ]; then adb_ uninstall "$pkg" >/dev/null; fi
 
 adb_ shell rm -rf "$dir"
 exit $status

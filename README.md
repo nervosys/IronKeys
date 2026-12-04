@@ -125,8 +125,9 @@ maintained here now.
   16 QPR2 including a per-use agreement key). Every key there was
   software-level, so TEE and StrongBox keys and the StrongBox fallback to
   the TEE are untested, as are a prompt actually answered (a person must
-  answer `BiometricPrompt`) and biometric enrollment changes. Built also
-  for `aarch64-linux-android`, which has not run. API levels below 30 are
+  answer `BiometricPrompt`) and biometric enrollment changes. The
+  `aarch64-linux-android` build passed the same phases on the 16 QPR2 emulator
+  under ARM translation, not on an arm64 CPU. API levels below 30 are
   refused.
 - There is no Apple `SymmetricSealer`: the Secure Enclave holds P-256 keys
   only, not AES keys.
@@ -198,6 +199,7 @@ bash scripts/test-softhsm.sh        # PKCS#11 provider against SoftHSM (Linux)
 bash scripts/test-swtpm.sh          # TPM 2.0 provider against swtpm (Linux)
 bash scripts/test-android-emulator.sh   # Android provider on a running emulator (ANDROID_SERIAL picks it)
 IRONKEYS_TEST_ANDROID_AUTH=1 bash scripts/test-android-emulator.sh   # also the per-use phases; sets a PIN, test emulators only
+IRONKEYS_ANDROID_TARGET=aarch64-linux-android bash scripts/test-android-emulator.sh   # the arm64 build, in the app (translated on an x86_64 emulator)
 cargo check --target aarch64-apple-ios --features apple --tests   # Apple provider, type-check
 ```
 

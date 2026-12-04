@@ -6,7 +6,8 @@
 // thread. Its output, which the native library prints to stdout, goes to
 // files/<phase>.log, and its failure count to files/<phase>.done once it is
 // over; read both with `run-as`. Sealer generations are kept in the files
-// directory too, so a later phase in a new process can reopen a sealer.
+// directory too (the library finds it from the process name), so a later
+// phase in a new process can reopen a sealer.
 package ai.nervosys.ironkeys.devicetest;
 
 import android.app.Activity;
@@ -53,7 +54,6 @@ public final class Runner extends Activity {
             FileDescriptor fd = log.getFD();
             Os.dup2(fd, 1);
             Os.dup2(fd, 2);
-            Os.setenv("IRONKEYS_DT_STATE", dir.getAbsolutePath(), true);
             System.loadLibrary("ironkeys_device_test");
             // IkDeviceTest is in the unnamed package, which named-package
             // source cannot refer to; its native method binds to

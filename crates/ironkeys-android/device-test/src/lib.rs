@@ -4,8 +4,9 @@
 //! `app/` (an installed app, for the phases that need Gatekeeper) loads it in
 //! an app process; both call `Java_IkDeviceTest_run`. Each check prints
 //! `PASS`, `FAIL` or `SKIP` with what it saw, so the log is the evidence.
-//! Sealer generations are kept in the directory `IRONKEYS_DT_STATE` names, so
-//! a phase in a later process can reopen a sealer. Phases:
+//! Sealer generations are kept in a file (in the directory
+//! `IRONKEYS_DT_STATE` names, or the app's files directory), so a phase in a
+//! later process can reopen a sealer. Phases:
 //!
 //! - 0, all: everything that needs no user authentication.
 //! - 1, auth-create: create keys under `AccessPolicy::user_presence()` (an
@@ -502,10 +503,27 @@ static GENERATIONS: std::sync::Mutex<Vec<(String, Generation)>> = std::sync::Mut
 
 /// Where generations outlive the process, so that a phase run in a later
 /// process (auth-use after auth-create) can reopen a sealer: the directory in
-/// `IRONKEYS_DT_STATE`, set by the loader, if any.
+/// `IRONKEYS_DT_STATE` (set by the script under `app_process`) or else, in
+/// the app, the app's own files directory, found from the process name.
+/// The app does not set the variable: a library run under ARM translation
+/// (an arm64 build on an x86_64 emulator) has its own copy of the C
+/// environment, which `Os.setenv` in Java does not reach, while
+/// `/proc/self/cmdline` is the kernel's and the same for both.
 fn generation_file(alias: &str) -> Option<std::path::PathBuf> {
-    let dir = std::env::var_os("IRONKEYS_DT_STATE")?;
-    Some(std::path::Path::new(&dir).join(format!("{alias}.generation")))
+    let dir = match std::env::var_os("IRONKEYS_DT_STATE") {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => {
+            let cmdline = std::fs::read("/proc/self/cmdline").ok()?;
+            let name = cmdline.split(|&b| b == 0).next()?;
+            let name = std::str::from_utf8(name).ok()?;
+            if name.is_empty() || name.contains('/') {
+                return None;
+            }
+            let dir = std::path::Path::new("/data/data").join(name).join("files");
+            dir.is_dir().then_some(dir)?
+        }
+    };
+    Some(dir.join(format!("{alias}.generation")))
 }
 
 fn remember(alias: &str, generation: Generation) {

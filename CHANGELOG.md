@@ -40,6 +40,18 @@
     `agree` and an unauthenticated prepared `agree` were both refused,
     before and after the PIN unlock. The device test now checks the
     agreement key in the auth phases from 36.1 on.
+  - The `aarch64-linux-android` build ran too, on the same 36.1 x86_64
+    emulator, whose image runs arm64 apps through ARM translation
+    (`libndk_translation`): every phase passed, in the app. This is the
+    arm64 code under a translator, not on an arm64 CPU. With a library for
+    another ABI than the device's, the script now skips `app_process`
+    (which cannot load it) and runs the no-authentication checks in the
+    app. The app no longer passes its state directory in the environment:
+    a translated library has its own C environment, which `Os.setenv` does
+    not reach, so `auth-use` could not find the generation `auth-create`
+    stored; the device test finds the app's files directory from its
+    process name instead. The script also asks cargo for its target
+    directory instead of assuming `target/`.
 - `ironkeys-kms`: the TLS handshake to AWS follows the stack's default,
   CNSA first (owner decisions D5 and D5a of 2026-12-03):
   - groups SecP384r1MLKEM1024, X25519MLKEM768, then classical P-384, X25519

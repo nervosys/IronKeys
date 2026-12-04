@@ -24,9 +24,10 @@ alias").
 `scripts/test-android-emulator.sh`, passed on Android 16 and Android 16 QPR2
 x86_64 emulators, including the per-use authentication phases, which run in
 an installed app (`device-test/app`) because creating an
-authentication-bound key needs Gatekeeper. Those emulators' Keystore is
-software: no TEE or StrongBox key, no physical device, and no `aarch64`
-run.
+authentication-bound key needs Gatekeeper. The `aarch64` build passed
+too, on the Android 16 QPR2 emulator under ARM translation, not on an
+arm64 CPU. Those emulators' Keystore is software: no TEE or StrongBox
+key and no physical device.
 
 AGPL-3.0-or-later, with a commercial licence available from NERVOSYS
 (licensing@nervosys.ai).
