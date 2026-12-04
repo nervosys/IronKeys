@@ -33,6 +33,13 @@
     `auth-create` made. On the emulator all five phases passed: 14 checks
     under `app_process`, 14 in the app, and the three authentication phases,
     with the keystore log showing the PIN unlock before `auth-use`.
+  - On Android 16 QPR2 (SDK_INT_FULL 3600001, BE4B.251210.005, software
+    Keystore) the same run passed, with the per-use agreement path that
+    starts there: `create` made a per-use P-256 agreement key under
+    `user_presence()` (KeyInfo: required, types 3, validity 0), and a plain
+    `agree` and an unauthenticated prepared `agree` were both refused,
+    before and after the PIN unlock. The device test now checks the
+    agreement key in the auth phases from 36.1 on.
 - `ironkeys-kms`: the TLS handshake to AWS follows the stack's default,
   CNSA first (owner decisions D5 and D5a of 2026-12-03):
   - groups SecP384r1MLKEM1024, X25519MLKEM768, then classical P-384, X25519

@@ -1081,6 +1081,30 @@ fn per_use_refused(ks: &Keystore) -> R {
         "prepared seal, not authenticated",
         prepared.seal(b"a", b"x").map(|v| v.len()),
     )?);
+    // From Android 16 QPR2 auth-create made a per-use agreement key too.
+    if ks.supports_per_use_agreement() {
+        let key = AndroidKeyAgreement::open(
+            ks,
+            AUTH_AGREE,
+            Role::AgreeP256,
+            KeystoreValidation::NONE,
+            CustodyPolicy::Any,
+        )
+        .map_err(e("open agreement"))?;
+        ensure(key.report().per_use, "opened agreement key is not per-use")?;
+        let (peer, _) = p256_peer(key.public_key());
+        let mut shared = [0u8; 32];
+        notes.push(refused("plain agree", key.agree(&peer, &mut shared))?);
+        let p = key.prepare().map_err(e("prepare agree"))?;
+        ensure(
+            p.crypto_object().is_some(),
+            "no CryptoObject for the agreement",
+        )?;
+        notes.push(refused(
+            "prepared agree, not authenticated",
+            p.agree(&peer, &mut shared),
+        )?);
+    }
     Ok(notes.join("; "))
 }
 
