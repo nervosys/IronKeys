@@ -161,11 +161,15 @@ impl AccessPolicy {
 pub(crate) const SDK_FULL_36_1: i32 = 3_600_001;
 
 /// Whether a key whose `KeyInfo` reports these values needs an
-/// authentication for every use: authentication required and a validity of
-/// -1 (`getUserAuthenticationValidityDurationSeconds`).
+/// authentication for every use: authentication required and no validity
+/// window (`getUserAuthenticationValidityDurationSeconds`). Keystore2, from
+/// Android 12, reports 0 for such a key, as it stores no timeout for it (seen
+/// on Android 16); the Keystore before it reported -1. Neither can be a
+/// window: a window is at least one second, and a timeout of 0 requested
+/// means every use.
 #[cfg_attr(not(all(feature = "android", target_os = "android")), allow(dead_code))]
 pub(crate) const fn android_per_use(required: bool, validity_secs: i32) -> bool {
-    required && validity_secs < 0
+    required && validity_secs <= 0
 }
 
 impl AccessPolicy {
@@ -197,7 +201,7 @@ impl AccessPolicy {
             Ok(None) => !required,
             Ok(Some((secs, want_types, want_invalidated))) => {
                 let window_ok = if secs == 0 {
-                    validity_secs < 0
+                    validity_secs <= 0
                 } else {
                     validity_secs == secs
                 };
@@ -279,12 +283,13 @@ mod tests {
     #[test]
     fn a_key_that_came_back_with_another_authentication_is_not_accepted() {
         let p = AccessPolicy::user_presence();
-        // What a per-use key reports: required, both types, -1, not
-        // invalidated.
+        // What a per-use key reports: required, both types, no window (0
+        // from Keystore2, -1 before it), not invalidated.
+        assert!(p.android_auth_applied(true, 3, 0, false));
         assert!(p.android_auth_applied(true, 3, -1, false));
         // A 30-second window instead of every use: refused.
         assert!(!p.android_auth_applied(true, 3, 30, false));
-        assert!(!p.android_auth_applied(true, 3, 0, false));
+        assert!(!p.android_auth_applied(true, 3, 1, false));
         assert!(!p.android_auth_applied(false, 0, 0, false));
         assert!(!p.android_auth_applied(true, 2, -1, false));
         assert!(!p.android_auth_applied(true, 3, -1, true));
@@ -294,6 +299,7 @@ mod tests {
         };
         assert!(windowed.android_auth_applied(true, 3, 30, false));
         assert!(!windowed.android_auth_applied(true, 3, -1, false));
+        assert!(!windowed.android_auth_applied(true, 3, 0, false));
         assert!(AccessPolicy::NONE.android_auth_applied(false, 0, 0, false));
         assert!(!AccessPolicy::NONE.android_auth_applied(true, 3, -1, false));
     }
@@ -322,10 +328,13 @@ mod tests {
     }
 
     #[test]
-    fn a_key_reporting_minus_one_is_per_use_and_a_window_is_not() {
+    fn a_key_reporting_no_window_is_per_use_and_a_window_is_not() {
+        // Keystore2 (Android 12+) reports 0, the Keystore before it -1.
+        assert!(android_per_use(true, 0));
         assert!(android_per_use(true, -1));
-        assert!(!android_per_use(true, 0));
+        assert!(!android_per_use(true, 1));
         assert!(!android_per_use(true, 30));
+        assert!(!android_per_use(false, 0));
         assert!(!android_per_use(false, -1));
     }
 }

@@ -300,7 +300,8 @@ pub struct KeyReport {
     pub user_auth_required: bool,
     /// `KeyProperties.AUTH_*` flags: 1 device credential, 2 strong biometric.
     pub user_auth_types: i32,
-    /// Seconds an authentication stays valid; -1 if every use needs one.
+    /// Seconds an authentication stays valid; 0 (Android 12+) or -1 (before)
+    /// if every use needs one.
     pub user_auth_validity_secs: i32,
     /// Whether every use needs its own authentication, through a prepared
     /// operation.

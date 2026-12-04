@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The device test as an installed app, for the phases app_process cannot run:
+  creating an authentication-bound key needs the Gatekeeper service, which an
+  app may reach and the shell user may not. Built and driven by
+  scripts/test-android-emulator.sh; for test devices only. The activity is
+  exported so that `adb shell am start` can launch it, and the app is
+  debuggable so that `run-as` can read its results; the script uninstalls it
+  when it is done.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="ai.nervosys.ironkeys.devicetest">
+    <application
+        android:label="IronKeys device test"
+        android:extractNativeLibs="true"
+        android:allowBackup="false">
+        <activity
+            android:name=".Runner"
+            android:exported="true"
+            android:excludeFromRecents="true" />
+    </application>
+</manifest>

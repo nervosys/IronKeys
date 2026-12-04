@@ -1,18 +1,22 @@
 //! The Android provider's device test, run inside a Java VM.
 //!
-//! `java/IkDeviceTest.java` loads this library and calls
-//! `Java_IkDeviceTest_run`. Each check prints `PASS`, `FAIL` or `SKIP` with
-//! what it saw, so the log is the evidence. Phases:
+//! `java/IkDeviceTest.java` loads this library under `app_process`, and
+//! `app/` (an installed app, for the phases that need Gatekeeper) loads it in
+//! an app process; both call `Java_IkDeviceTest_run`. Each check prints
+//! `PASS`, `FAIL` or `SKIP` with what it saw, so the log is the evidence.
+//! Sealer generations are kept in the directory `IRONKEYS_DT_STATE` names, so
+//! a phase in a later process can reopen a sealer. Phases:
 //!
 //! - 0, all: everything that needs no user authentication.
 //! - 1, auth-create: create keys under `AccessPolicy::user_presence()` (an
 //!   authentication on every use), read their `KeyInfo` back, and check that
 //!   no use without a prompt over that very operation succeeds. Needs a
-//!   secure lock screen.
+//!   secure lock screen, and the app.
 //! - 2, auth-use: run just after unlocking the device with its PIN: the same
 //!   uses must still be refused, because an unlock authorizes no per-use
-//!   operation. A real `BiometricPrompt` over a `CryptoObject` cannot be
-//!   driven from `app_process`, so the success path is not exercised here.
+//!   operation. The success path needs a person to answer a
+//!   `BiometricPrompt` over the operation's `CryptoObject`, so it is not
+//!   exercised here.
 //! - 3, auth-cleanup: delete them.
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -496,18 +500,52 @@ const SEAL_HW: &str = "ironkeys-dt-seal-hw";
 /// its own storage.
 static GENERATIONS: std::sync::Mutex<Vec<(String, Generation)>> = std::sync::Mutex::new(Vec::new());
 
+/// Where generations outlive the process, so that a phase run in a later
+/// process (auth-use after auth-create) can reopen a sealer: the directory in
+/// `IRONKEYS_DT_STATE`, set by the loader, if any.
+fn generation_file(alias: &str) -> Option<std::path::PathBuf> {
+    let dir = std::env::var_os("IRONKEYS_DT_STATE")?;
+    Some(std::path::Path::new(&dir).join(format!("{alias}.generation")))
+}
+
 fn remember(alias: &str, generation: Generation) {
     let mut g = GENERATIONS.lock().unwrap();
     g.retain(|(a, _)| a != alias);
     g.push((alias.to_owned(), generation));
+    if let Some(path) = generation_file(alias)
+        && let Err(err) = std::fs::write(&path, generation.as_bytes())
+    {
+        println!(
+            "NOTE could not store the generation at {}: {err}",
+            path.display()
+        );
+    }
 }
 
 fn recall(alias: &str) -> Result<Generation, String> {
     let g = GENERATIONS.lock().unwrap();
-    g.iter()
-        .find(|(a, _)| a == alias)
-        .map(|(_, stored)| *stored)
-        .ok_or_else(|| format!("no stored generation for {alias}"))
+    if let Some((_, stored)) = g.iter().find(|(a, _)| a == alias) {
+        return Ok(*stored);
+    }
+    let path = generation_file(alias).ok_or_else(|| format!("no stored generation for {alias}"))?;
+    let bytes = std::fs::read(&path).map_err(|err| {
+        format!(
+            "no stored generation for {alias} at {}: {err}",
+            path.display()
+        )
+    })?;
+    let bytes = bytes
+        .try_into()
+        .map_err(|_| format!("the stored generation for {alias} has the wrong length"))?;
+    Ok(Generation::from_bytes(bytes))
+}
+
+/// Forget a stored generation, with its key.
+fn forget(alias: &str) {
+    GENERATIONS.lock().unwrap().retain(|(a, _)| a != alias);
+    if let Some(path) = generation_file(alias) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn open_sealer_as(
@@ -568,8 +606,14 @@ fn aes_sealer(ks: &Keystore) -> R {
     let b = s.seal(b"db key v1", &secret).map_err(e("seal again"))?;
     ensure(a.len() == 32 + sealer::OVERHEAD, "sealed length")?;
     ensure(&a[..8] == b"IKSL\x01\x01\x0c\x00", "sealed header")?;
-    ensure(&a[8..40] == s.key_ref(), "the key reference is not in the header")?;
-    ensure(a[40..52] != b[40..52], "the Keystore chose the same IV twice")?;
+    ensure(
+        &a[8..40] == s.key_ref(),
+        "the key reference is not in the header",
+    )?;
+    ensure(
+        a[40..52] != b[40..52],
+        "the Keystore chose the same IV twice",
+    )?;
     let mut out = [0u8; 32];
     ensure(
         s.open(b"db key v1", &a, &mut out).map_err(e("open"))? == 32,
@@ -616,9 +660,7 @@ fn aes_sealer(ks: &Keystore) -> R {
     let other = open_sealer_as(ks, SEAL, next)?;
     let mut out = [0xaau8; 32];
     ensure(
-        other
-            .open(b"db key v1", &a, &mut out)
-            .map_err(|e| e.kind())
+        other.open(b"db key v1", &a, &mut out).map_err(|e| e.kind())
             == Err(ErrorKind::InvalidParameter),
         "a value of another generation was not refused as InvalidParameter",
     )?;
@@ -638,13 +680,8 @@ fn sealer_policy(ks: &Keystore) -> R {
         trusted_environment: both,
     };
     let generation = recall(SEAL)?;
-    let declared = AndroidSealer::open(
-        ks,
-        SEAL,
-        generation,
-        both,
-        CustodyPolicy::DeclaredValidated,
-    );
+    let declared =
+        AndroidSealer::open(ks, SEAL, generation, both, CustodyPolicy::DeclaredValidated);
     let hardware_level = matches!(
         report.security_level,
         SecurityLevel::StrongBox | SecurityLevel::TrustedEnvironment
@@ -890,9 +927,11 @@ fn per_use_report(alias: &str, r: &android::KeyReport) -> R {
         r.user_auth_types == 3,
         "KeyInfo: auth types are not BIOMETRIC_STRONG | DEVICE_CREDENTIAL",
     )?;
+    // Keystore2 (Android 12+) reports 0 for every use, the Keystore before
+    // it -1.
     ensure(
-        r.user_auth_validity_secs == -1,
-        "KeyInfo: validity is not -1 (every use)",
+        r.user_auth_validity_secs <= 0,
+        "KeyInfo: validity is a window, not every use",
     )?;
     ensure(r.per_use, "the report does not say per-use")?;
     ensure(
@@ -1049,6 +1088,7 @@ fn auth_cleanup(ks: &Keystore) -> R {
     for a in [AUTH_AGREE, AUTH_SIGN, AUTH_SEAL, "ironkeys-dt-auth-strict"] {
         android::delete(ks, a).map_err(e("delete"))?;
     }
+    forget(AUTH_SEAL);
     ensure(
         android::report(ks, AUTH_SIGN, Role::SignP256).is_err(),
         "a deleted key still reports",

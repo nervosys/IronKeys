@@ -15,9 +15,24 @@
     of printing it. `scripts/test-android-emulator.sh` runs under Git Bash
     on Windows: it uses the NDK's `.cmd` linker wrapper and keeps Git Bash
     from rewriting device paths.
-  - The authentication phases (`IRONKEYS_TEST_ANDROID_AUTH=1`) cannot run
-    from `app_process`: creating an auth-bound key needs the Gatekeeper
-    service, which the shell user cannot reach. They need an installed app.
+  - Per-use keys were not recognised from Android 12 on: Keystore2 reports
+    their validity window as 0, where the Keystore before it reported -1,
+    and IronKeys accepted only -1. `create` under
+    `AccessPolicy::user_presence()` deleted the new key and returned
+    `Unsupported` ("the Keystore did not apply the requested user
+    authentication"), and `KeyReport::per_use` read false for an existing
+    per-use key. Required authentication with a window of 0 or -1 now means
+    every use; a window is at least one second, so neither is ambiguous.
+  - The authentication phases (`IRONKEYS_TEST_ANDROID_AUTH=1`) run in an
+    installed app, `crates/ironkeys-android/device-test/app`, which the
+    script builds with the SDK's aapt2, d8, zipalign and apksigner, installs,
+    drives with `am start` and uninstalls: creating an auth-bound key needs
+    the Gatekeeper service, which `app_process` (the shell user) cannot
+    reach. The app runs the no-authentication checks too. Sealer generations
+    now outlive a phase's process, so `auth-use` can reopen the sealer
+    `auth-create` made. On the emulator all five phases passed: 14 checks
+    under `app_process`, 14 in the app, and the three authentication phases,
+    with the keystore log showing the PIN unlock before `auth-use`.
 - `ironkeys-kms`: the TLS handshake to AWS follows the stack's default,
   CNSA first (owner decisions D5 and D5a of 2026-12-03):
   - groups SecP384r1MLKEM1024, X25519MLKEM768, then classical P-384, X25519

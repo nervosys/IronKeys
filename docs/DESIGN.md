@@ -212,8 +212,9 @@ so each operation goes in two phases:
 
 A plain `sign`, `agree`, `seal` or `open` on a per-use key is refused with
 `ProviderRefused` before the Keystore is asked (`KeyReport::per_use`, from
-`KeyInfo` validity -1). A prepared operation that the prompt did not
-authenticate is refused by the Keystore itself. A device unlock authorizes
+`KeyInfo`: authentication required and no validity window, which Keystore2
+reports as 0 and the Keystore before Android 12 as -1). A prepared operation
+that the prompt did not authenticate is refused by the Keystore itself. A device unlock authorizes
 no per-use operation; the emulator test checks that after a PIN unlock.
 
 `create` checks the new key's `KeyInfo` against the policy (required, types,
