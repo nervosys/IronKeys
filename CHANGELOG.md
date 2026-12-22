@@ -1,8 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-22
 
-- IronCrypto 0.4 to 0.11, in every crate that uses it: `ironkeys`,
+`ironkeys`, `ironkeys-pkcs11`, `-tpm2`, `-kms` and `-cng` are 0.3.0.
+`ironkeys-apple` and `ironkeys-android` are released for the first time, at
+0.2.0.
+
+- IronCrypto 0.3 to 0.11, in every crate that uses it: `ironkeys`,
   `ironkeys-pkcs11`, `-tpm2`, `-kms` and `-cng`, now 0.3.0. IronKeys returns
   IronCrypto's types (`Error`, public keys, signatures), so a caller must be
   on IronCrypto 0.11 too.
@@ -160,10 +164,8 @@
     and attached only to a key whose reported level matches; a software or
     unknown-level key never carries one. On Apple platforms the declaration
     is about the Secure Enclave and never attaches to a Keychain key.
-    **Android: compile-only, never run.** Built for `x86_64-linux-android`
-    and `aarch64-linux-android`; the emulator test
-    (`scripts/test-android-emulator.sh`) is built and has not been run. No
-    physical device; TEE and StrongBox keys have not been run.
+    **Android status:** run on emulators only, with the software Keystore
+    (above). No physical device; TEE and StrongBox keys have not been run.
   - `ironkeys::wrapped` (feature `wrapped`): Ed25519 and X25519 identity
     keys whose seed is sealed to a platform P-256 agreement key, as a
     197-byte blob. Software custody: the `Hardware`, `NonExportable` and
@@ -183,9 +185,6 @@
   X25519 keys) as `Vulnerable` in the post-quantum inventory, and open
   questions on hardware symmetric sealing, authentication reuse and
   attestation.
-- Moves to IronCrypto 0.4.0 (`>=0.4.0, <0.5`). The `kms` feature still pulls
-  IronSocketLayer 0.7.2, which is on IronCrypto 0.3, so that build carries
-  both until IronSocketLayer moves.
 - Adds `ironkeys::inventory` and `QuantumExposure`: for each key, its
   algorithm, role, custody class and whether its algorithm is
   quantum-vulnerable, from IronCrypto's ontology. Adds a dependency on

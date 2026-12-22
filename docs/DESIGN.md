@@ -304,7 +304,7 @@ SHA-256 collision, and even then the result is the prompt the check exists to
 save, never a wrong opening.
 
 The formats were redefined in place: IKSL and scheme 2 had not been released
-(the last crate release is 0.2.0) and nothing had been sealed on a device, so
+(the last crate release was 0.2.0) and nothing had been sealed on a device, so
 there is no version 2 and no reader for the drafts' layout. A value in that
 layout is refused with `InvalidParameter` before the Keystore is asked (its
 bytes 8 to 40 are not this sealer's reference); a draft scheme-2 blob, which
