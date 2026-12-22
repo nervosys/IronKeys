@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- IronCrypto 0.4 to 0.11, in every crate that uses it: `ironkeys`,
+  `ironkeys-pkcs11`, `-tpm2`, `-kms` and `-cng`, now 0.3.0. IronKeys returns
+  IronCrypto's types (`Error`, public keys, signatures), so a caller must be
+  on IronCrypto 0.11 too.
+- `QuantumExposure` reads two assumptions IronCrypto's ontology has added.
+  `one-way-functions`, which it now lists beside every other one, is neither a
+  basis nor a mark against one; unclassified, it made every ML-DSA and SLH-DSA
+  key report as quantum-vulnerable. `ff-discrete-log` is classical, beside RSA
+  and elliptic curves.
+
 - Android, found by the first run of the device test on an emulator
   (Android 16, SDK_INT_FULL 3600000, software Keystore):
   - `key_info` failed for a native Ed25519 key: the Keystore registers no

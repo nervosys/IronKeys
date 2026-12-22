@@ -184,6 +184,25 @@ mod tests {
         assert_eq!(of(&[A::Sha2]), QuantumExposure::Resistant);
         assert_eq!(of(&[A::Keccak, A::Sha2]), QuantumExposure::Resistant);
         assert_eq!(of(&[A::Rsa, A::ModuleLwe]), QuantumExposure::Hybrid);
+        assert_eq!(of(&[A::FfDiscreteLog]), QuantumExposure::Vulnerable);
+        assert_eq!(
+            of(&[A::FfDiscreteLog, A::ModuleLwe]),
+            QuantumExposure::Hybrid
+        );
+        // one-way functions vouch for nothing, and count against nothing
+        assert_eq!(of(&[A::OneWayFunctions]), QuantumExposure::Vulnerable);
+        assert_eq!(
+            of(&[A::EcDiscreteLog, A::OneWayFunctions]),
+            QuantumExposure::Vulnerable
+        );
+        assert_eq!(
+            of(&[A::Aes, A::OneWayFunctions]),
+            QuantumExposure::Vulnerable
+        );
+        assert_eq!(
+            of(&[A::ModuleLwe, A::ModuleSis, A::OneWayFunctions]),
+            QuantumExposure::Resistant
+        );
     }
 
     struct Fake;

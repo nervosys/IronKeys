@@ -126,14 +126,13 @@ impl AgreementAlgorithm {
 /// Read from the hardness assumptions the IronCrypto ontology records for the
 /// algorithm and for everything it is built on. RSA and elliptic-curve
 /// discrete logarithms are the assumptions a large quantum computer breaks.
-/// The ontology has no finite-field discrete-log assumption, so none of its
-/// entries is classed by that one. This is an inventory aid, not a security
+/// Finite-field discrete logarithms are too. This is an inventory aid, not a security
 /// proof: it says what the algorithm rests on, not when a break will come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum QuantumExposure {
-    /// Rests on RSA or elliptic-curve discrete logarithms with no lattice
-    /// assumption beside them. Plan its replacement. Also the class for
+    /// Rests on RSA or on elliptic-curve or finite-field discrete logarithms
+    /// with no lattice assumption beside them. Plan its replacement. Also the class for
     /// anything that is neither `Hybrid` nor `Resistant`: an empty set of
     /// assumptions, and any set holding an assumption IronKeys has not
     /// classified, unless that set is `Hybrid`.
@@ -161,16 +160,19 @@ impl QuantumExposure {
     /// the hash-function ones that hash-based signatures rest on). Anything
     /// else, an empty set and an assumption this code has not classified
     /// included, is `Vulnerable`, so a new assumption is looked at before it
-    /// is trusted. A classical public-key assumption beside a lattice one is
+    /// is trusted. That one-way functions exist is no basis of its own and no
+    /// mark against one: every other assumption implies it, and the ontology
+    /// lists it beside them. A classical public-key assumption beside a lattice one is
     /// `Hybrid`.
     pub fn of_set(set: impl IntoIterator<Item = ic_ontology::Assumption>) -> Self {
         use ic_ontology::Assumption as A;
         let (mut classical, mut lattice, mut hash, mut other) = (false, false, false, false);
         for a in set {
             match a {
-                A::Rsa | A::EcDiscreteLog => classical = true,
+                A::Rsa | A::EcDiscreteLog | A::FfDiscreteLog => classical = true,
                 A::ModuleLwe | A::ModuleSis => lattice = true,
                 A::Sha2 | A::Keccak | A::Blake2 => hash = true,
+                A::OneWayFunctions => {}
                 _ => other = true,
             }
         }

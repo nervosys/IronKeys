@@ -1,6 +1,6 @@
 [package]
 name = "ironkeys"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "AGPL-3.0-or-later"
@@ -26,32 +26,32 @@ members = [
 # 0.3.1 scrubs registers and stack after secret-handling code. 0.2.24 was
 # the first release with the ProviderUnavailable and
 # ProviderRefused error kinds the device providers report.
-ic-core = { version = ">=0.4.0, <0.5", default-features = false }
+ic-core = { version = ">=0.11.0, <0.12", default-features = false }
 # In-memory keys: IronCrypto's signer, first released in 0.2.21.
-ic-sig = { version = ">=0.4.0, <0.5", default-features = false, optional = true }
+ic-sig = { version = ">=0.11.0, <0.12", default-features = false, optional = true }
 # The quantum-exposure report reads the hardness assumptions from the ontology.
-ic-ontology = { version = ">=0.4.0, <0.5", default-features = false }
+ic-ontology = { version = ">=0.11.0, <0.12", default-features = false }
 # The PKCS#11 provider: the native boundary, and IronCrypto for the digest,
 # point validation and signature encoding around it.
-ironkeys-pkcs11 = { path = "crates/ironkeys-pkcs11", version = "0.2.0", optional = true }
+ironkeys-pkcs11 = { path = "crates/ironkeys-pkcs11", version = "0.3.0", optional = true }
 # The TPM 2.0 provider: the native command layer with its device transports.
-ironkeys-tpm2 = { path = "crates/ironkeys-tpm2", version = "0.2.0", features = ["device"], optional = true }
+ironkeys-tpm2 = { path = "crates/ironkeys-tpm2", version = "0.3.0", features = ["device"], optional = true }
 # The AWS KMS provider: the client, with its TLS and bundled roots.
-ironkeys-kms = { path = "crates/ironkeys-kms", version = "0.2.0", optional = true }
-ic-ec = { version = ">=0.4.0, <0.5", optional = true }
-ic-hash = { version = ">=0.4.0, <0.5", optional = true }
-ic-pkix = { version = ">=0.4.0, <0.5", optional = true }
+ironkeys-kms = { path = "crates/ironkeys-kms", version = "0.3.0", optional = true }
+ic-ec = { version = ">=0.11.0, <0.12", optional = true }
+ic-hash = { version = ">=0.11.0, <0.12", optional = true }
+ic-pkix = { version = ">=0.11.0, <0.12", optional = true }
 # Seed-wrapped identity keys: the seed comes from the DRBG, is sealed with
 # AES-256-GCM under an HKDF-SHA256 key, and is used by ic-ec.
-ic-drbg = { version = ">=0.4.0, <0.5", optional = true }
-ic-kdf = { version = ">=0.4.0, <0.5", optional = true }
-ic-mac = { version = ">=0.4.0, <0.5", optional = true }
-ic-cipher = { version = ">=0.4.0, <0.5", optional = true }
+ic-drbg = { version = ">=0.11.0, <0.12", optional = true }
+ic-kdf = { version = ">=0.11.0, <0.12", optional = true }
+ic-mac = { version = ">=0.11.0, <0.12", optional = true }
+ic-cipher = { version = ">=0.11.0, <0.12", optional = true }
 
 # The Windows CNG provider: the native boundary to the Platform Crypto
 # Provider.
 [target.'cfg(windows)'.dependencies]
-ironkeys-cng = { path = "crates/ironkeys-cng", version = "0.2.0", optional = true }
+ironkeys-cng = { path = "crates/ironkeys-cng", version = "0.3.0", optional = true }
 
 # The Apple provider: the native boundary to Security.framework (Keychain and
 # Secure Enclave). Builds nothing on other systems.
@@ -65,13 +65,13 @@ ironkeys-android = { path = "crates/ironkeys-android", version = "0.2.0", option
 
 # The software provider's tests build a key and verify what it signs.
 [dev-dependencies]
-ic-pkix = { version = ">=0.4.0, <0.5" }
-ic-drbg = { version = ">=0.4.0, <0.5", features = ["std"] }
-ic-ec = { version = ">=0.4.0, <0.5" }
-ic-sig = { version = ">=0.4.0, <0.5" }
+ic-pkix = { version = ">=0.11.0, <0.12" }
+ic-drbg = { version = ">=0.11.0, <0.12", features = ["std"] }
+ic-ec = { version = ">=0.11.0, <0.12" }
+ic-sig = { version = ">=0.11.0, <0.12" }
 # The KMS provider's tests run a mock KMS that reads the requests.
-ic-json = { version = ">=0.4.0, <0.5" }
-ic-hash = { version = ">=0.4.0, <0.5" }
+ic-json = { version = ">=0.11.0, <0.12" }
+ic-hash = { version = ">=0.11.0, <0.12" }
 
 [features]
 default = ["std"]
