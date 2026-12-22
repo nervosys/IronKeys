@@ -6,6 +6,8 @@
   `ironkeys-pkcs11`, `-tpm2`, `-kms` and `-cng`, now 0.3.0. IronKeys returns
   IronCrypto's types (`Error`, public keys, signatures), so a caller must be
   on IronCrypto 0.11 too.
+- `ironkeys-kms` moves from IronSocketLayer 0.7 to 0.10, so the build links one
+  IronCrypto; it had two.
 - `QuantumExposure` reads two assumptions IronCrypto's ontology has added.
   `one-way-functions`, which it now lists beside every other one, is neither a
   basis nor a mark against one; unclassified, it made every ML-DSA and SLH-DSA

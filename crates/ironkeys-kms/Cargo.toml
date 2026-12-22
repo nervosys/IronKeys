@@ -17,7 +17,7 @@ ic-hash = { version = ">=0.11.0, <0.12" }
 ic-json = { version = ">=0.11.0, <0.12" }
 ic-mac = { version = ">=0.11.0, <0.12" }
 # The TLS 1.3 client the requests travel over.
-ironsocketlayer = { version = "0.7.0" }
+ironsocketlayer = { version = "0.10.0" }
 
 [lints.rust]
 unsafe_code = "forbid"
