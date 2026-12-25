@@ -1,6 +1,7 @@
 //! Minimal safe wrapper over Windows CNG (NCrypt) and TPM Base Services (TBS): the
-//! Microsoft Platform Crypto Provider for persisted keys and EK certificates, and
-//! raw TPM 2.0 command submission for a native TPM layer.
+//! Microsoft Platform Crypto Provider for persisted keys and EK certificates, the
+//! Microsoft Software Key Storage Provider for AES-256-GCM keys, and raw TPM 2.0
+//! command submission for a native TPM layer.
 //!
 //! With `ironkeys-pkcs11`, this is the only IronKeys code that contains `unsafe`. It
 //! exposes owned handles that are freed on drop and byte-oriented operations; every
@@ -9,7 +10,9 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use core::ptr::{null, null_mut};
+mod aes;
 mod ffi;
+pub use aes::{AesKey, GENERATION_LEN, SOFTWARE_PROVIDER, SoftwareProvider};
 use ffi::*;
 
 pub const PROVIDER: &str = "Microsoft Platform Crypto Provider";
@@ -42,6 +45,12 @@ pub type Result<T> = core::result::Result<T, Error>;
 pub mod status {
     /// `NTE_BAD_KEYSET`: no key with that name.
     pub const BAD_KEYSET: i32 = 0x8009_0016_u32 as i32;
+    /// `NTE_BAD_TYPE`: a key is there and is not the kind asked for.
+    pub const BAD_TYPE: i32 = 0x8009_000a_u32 as i32;
+    /// `STATUS_AUTH_TAG_MISMATCH`: a GCM tag that does not verify.
+    pub const AUTH_TAG_MISMATCH: i32 = 0xc000_a002_u32 as i32;
+    /// `NTE_EXISTS`: a key with that name is already there.
+    pub const EXISTS: i32 = 0x8009_000f_u32 as i32;
     /// `NTE_NOT_SUPPORTED`.
     pub const NOT_SUPPORTED: i32 = 0x8009_0029_u32 as i32;
     /// `TPM_E_AUTHFAIL` / `TPM_20_E_AUTH_FAIL`: wrong authorization.

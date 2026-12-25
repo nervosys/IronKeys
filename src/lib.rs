@@ -37,6 +37,8 @@ pub mod android;
 pub mod apple;
 #[cfg(all(feature = "cng", windows))]
 pub mod cng;
+#[cfg(all(feature = "cng", windows))]
+mod cng_sealer;
 #[cfg(any(feature = "apple", feature = "android"))]
 pub mod declared;
 pub mod inventory;
@@ -229,8 +231,12 @@ pub enum ProviderKind {
     Pkcs11,
     /// A TPM 2.0.
     Tpm2,
-    /// Windows CNG, including the Platform Crypto Provider.
+    /// The machine's TPM through Windows CNG's Platform Crypto Provider.
     WindowsCng,
+    /// A key in Windows' Software Key Storage Provider. Its operations run in
+    /// Windows' key isolation process and it is never returned to the app, but
+    /// no hardware holds it: an administrator of the machine can reach it.
+    WindowsCngSoftware,
     /// AWS Key Management Service.
     AwsKms,
     /// A P-256 key generated in an Apple Secure Enclave, through the
@@ -256,6 +262,7 @@ impl ProviderKind {
         Self::Pkcs11,
         Self::Tpm2,
         Self::WindowsCng,
+        Self::WindowsCngSoftware,
         Self::AwsKms,
         Self::AppleSecureEnclave,
         Self::AppleKeychain,
@@ -270,6 +277,7 @@ impl ProviderKind {
             Self::Pkcs11 => "pkcs11",
             Self::Tpm2 => "tpm2",
             Self::WindowsCng => "windows-cng",
+            Self::WindowsCngSoftware => "windows-cng-software",
             Self::AwsKms => "aws-kms",
             Self::AppleSecureEnclave => "apple-secure-enclave",
             Self::AppleKeychain => "apple-keychain",
@@ -286,9 +294,10 @@ impl ProviderKind {
     /// Where keys of this kind live.
     pub const fn custody(self) -> Custody {
         match self {
-            Self::Software | Self::AppleKeychain | Self::AndroidKeystoreSoftware => {
-                Custody::Software
-            }
+            Self::Software
+            | Self::WindowsCngSoftware
+            | Self::AppleKeychain
+            | Self::AndroidKeystoreSoftware => Custody::Software,
             Self::Pkcs11
             | Self::Tpm2
             | Self::WindowsCng
@@ -358,8 +367,8 @@ pub struct Provider {
 impl Provider {
     /// A provider of `kind` with that kind's usual properties and no declared
     /// validation: in-process software keys and Apple Keychain keys outside
-    /// the Secure Enclave are exportable; device and service keys, and Android
-    /// Keystore keys at any security level, are not.
+    /// the Secure Enclave are exportable; device and service keys, Windows key
+    /// storage keys, and Android Keystore keys at any security level, are not.
     pub const fn new(kind: ProviderKind) -> Self {
         Self {
             kind,
@@ -474,6 +483,11 @@ mod tests {
         let keychain = Provider::new(ProviderKind::AppleKeychain);
         assert_eq!(keychain.custody(), Custody::Software);
         assert!(keychain.exportable);
+        let windows = Provider::new(ProviderKind::WindowsCngSoftware);
+        assert_eq!(windows.custody(), Custody::Software);
+        assert!(!windows.exportable);
+        assert!(!CustodyPolicy::Hardware.permits(&windows));
+        assert!(CustodyPolicy::NonExportable.permits(&windows));
         let soft = Provider::new(ProviderKind::AndroidKeystoreSoftware);
         assert_eq!(soft.custody(), Custody::Software);
         assert!(!soft.exportable);

@@ -13,7 +13,9 @@
 //! application keeps a [`Generation`] beside the alias, and the sealer's
 //! **key reference** is derived from both. Every sealed value carries that
 //! reference, so a value for another key or generation is refused before the
-//! module is asked. There is no Apple implementation: the Secure Enclave
+//! module is asked. Windows key storage implements it with an AES-256-GCM key
+//! too (`cng::CngSealer`), and does keep the generation inside the key, so there
+//! the application stores nothing. There is no Apple implementation: the Secure Enclave
 //! holds P-256 keys only, not AES keys.
 //!
 //! # Sealed format, version 1
@@ -26,7 +28,7 @@
 //! | 6 | 1 | IV length, `0x0c` (12) |
 //! | 7 | 1 | reserved, `0x00` |
 //! | 8 | 32 | key reference: SHA-256 of the key's [`Generation::identity`] |
-//! | 40 | 12 | IV, chosen by the module |
+//! | 40 | 12 | IV, chosen by the module or its sealer |
 //! | 52 | n | ciphertext, as long as the plaintext |
 //! | 52 + n | 16 | GCM tag |
 //!
@@ -34,8 +36,9 @@
 //! IV), then the caller's associated data as a 32-bit big-endian length and
 //! its bytes. A sealed value therefore opens only with the associated data
 //! it was sealed with, and no header byte, key reference included, can change
-//! unnoticed. The module chooses the IV: the caller never supplies one, so a
-//! `(key, IV)` pair is never reused by this code.
+//! unnoticed. The caller never supplies an IV. The Android Keystore chooses its
+//! own; Windows takes one, which `CngSealer` draws at random from IronCrypto's
+//! DRBG for every seal. SP 800-38D allows a key 2^32 random IVs.
 //!
 //! # The key reference
 //!
@@ -72,7 +75,8 @@ pub const GENERATION_LEN: usize = 16;
 ///
 /// # What this does and does not bind
 ///
-/// No Android API stores application data with an AES Keystore key
+/// On Windows the generation is a property of the stored key itself, so none
+/// of what follows applies there. No Android API stores application data with an AES Keystore key
 /// (`KeyGenParameterSpec.Builder` has no such setter; an attestation
 /// challenge is refused for symmetric keys; `KeyInfo` reports only what the
 /// key was configured with). The generation is therefore **not** bound to
@@ -116,7 +120,7 @@ impl Generation {
 
     /// Draw a fresh generation from the operating system through
     /// IronCrypto's DRBG.
-    #[cfg(feature = "wrapped")]
+    #[cfg(any(feature = "wrapped", all(feature = "cng", windows)))]
     pub fn draw() -> Result<Self> {
         let mut g = [0u8; GENERATION_LEN];
         ic_drbg::Rng::from_os()?.fill(&mut g)?;
@@ -141,7 +145,7 @@ impl Generation {
     /// The key reference for `alias` in this generation: the SHA-256 of
     /// [`Generation::identity`]. This is what a sealer returns from
     /// [`SymmetricSealer::key_ref`] and what every sealed value carries.
-    #[cfg(feature = "wrapped")]
+    #[cfg(any(feature = "wrapped", all(feature = "cng", windows)))]
     pub fn key_ref(&self, alias: &[u8]) -> Result<[u8; KEY_REF_LEN]> {
         use ic_core::traits::Digest;
         let digest = ic_hash::Sha256::digest(&self.identity(alias)?)?;
@@ -234,7 +238,13 @@ pub const MAX_PLAINTEXT: usize = 64 * 1024;
 pub const MAX_AAD: usize = 64 * 1024;
 
 /// The header, key reference and IV of a version-1 sealed value.
-#[cfg_attr(not(all(feature = "android", target_os = "android")), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        all(feature = "android", target_os = "android"),
+        all(feature = "cng", windows)
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn prefix(
     algorithm: SealAlgorithm,
     key_ref: &[u8; KEY_REF_LEN],
@@ -259,7 +269,13 @@ pub(crate) fn prefix(
 
 /// The GCM associated data: the prefix (which holds the key reference), then
 /// the caller's data with its length.
-#[cfg_attr(not(all(feature = "android", target_os = "android")), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        all(feature = "android", target_os = "android"),
+        all(feature = "cng", windows)
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn gcm_aad(prefix: &[u8; PREFIX_LEN], aad: &[u8]) -> Result<Vec<u8>> {
     if aad.len() > MAX_AAD {
         return Err(Error::new(
@@ -275,7 +291,13 @@ pub(crate) fn gcm_aad(prefix: &[u8; PREFIX_LEN], aad: &[u8]) -> Result<Vec<u8>> 
 }
 
 /// Refuse a plaintext too long to seal.
-#[cfg_attr(not(all(feature = "android", target_os = "android")), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        all(feature = "android", target_os = "android"),
+        all(feature = "cng", windows)
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn check_plaintext(plaintext: &[u8]) -> Result<()> {
     if plaintext.len() > MAX_PLAINTEXT {
         return Err(Error::new(
@@ -287,7 +309,13 @@ pub(crate) fn check_plaintext(plaintext: &[u8]) -> Result<()> {
 }
 
 /// The sealed value from the prefix and the module's ciphertext-and-tag.
-#[cfg_attr(not(all(feature = "android", target_os = "android")), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        all(feature = "android", target_os = "android"),
+        all(feature = "cng", windows)
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn encode(
     prefix: &[u8; PREFIX_LEN],
     plaintext_len: usize,
@@ -306,13 +334,25 @@ pub(crate) fn encode(
 }
 
 /// A parsed sealed value.
-#[cfg_attr(not(all(feature = "android", target_os = "android")), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        all(feature = "android", target_os = "android"),
+        all(feature = "cng", windows)
+    )),
+    allow(dead_code)
+)]
 pub(crate) struct Parsed<'a> {
     pub(crate) prefix: [u8; PREFIX_LEN],
     pub(crate) body: &'a [u8],
 }
 
-#[cfg_attr(not(all(feature = "android", target_os = "android")), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        all(feature = "android", target_os = "android"),
+        all(feature = "cng", windows)
+    )),
+    allow(dead_code)
+)]
 impl Parsed<'_> {
     /// The IV the module chose.
     pub(crate) fn iv(&self) -> &[u8] {
@@ -330,6 +370,13 @@ impl Parsed<'_> {
 /// reference. This runs before the module is asked.
 ///
 /// The reference is public, so the comparison needs no constant time.
+#[cfg_attr(
+    not(any(
+        all(feature = "android", target_os = "android"),
+        all(feature = "cng", windows)
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn parse<'a>(
     algorithm: SealAlgorithm,
     key_ref: &[u8; KEY_REF_LEN],
@@ -371,7 +418,13 @@ pub(crate) fn parse<'a>(
 }
 
 /// The error for a value that does not open.
-#[cfg_attr(not(all(feature = "android", target_os = "android")), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        all(feature = "android", target_os = "android"),
+        all(feature = "cng", windows)
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn does_not_open() -> Error {
     Error::new(
         ErrorKind::AuthenticationFailed,
@@ -382,7 +435,13 @@ pub(crate) fn does_not_open() -> Error {
 /// Run `f` to open into `out` and wipe `out` if it fails, so that no partial
 /// or unauthenticated plaintext is left behind. `out` must hold
 /// `plaintext_len` bytes.
-#[cfg_attr(not(all(feature = "android", target_os = "android")), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        all(feature = "android", target_os = "android"),
+        all(feature = "cng", windows)
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn open_wiping(
     out: &mut [u8],
     plaintext_len: usize,
@@ -404,7 +463,13 @@ pub(crate) fn open_wiping(
     }
 }
 
-#[cfg_attr(not(all(feature = "android", target_os = "android")), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        all(feature = "android", target_os = "android"),
+        all(feature = "cng", windows)
+    )),
+    allow(dead_code)
+)]
 fn wipe(buf: &mut [u8]) {
     use ic_core::Zeroize;
     buf.zeroize();

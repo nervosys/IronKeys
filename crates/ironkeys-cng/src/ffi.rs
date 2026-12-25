@@ -45,6 +45,36 @@ pub struct TBS_CONTEXT_PARAMS2 {
 pub union TBS_CONTEXT_PARAMS2_0 {
     pub asUINT32: u32,
 }
+#[repr(C)]
+pub struct BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
+    pub cbSize: u32,
+    pub dwInfoVersion: u32,
+    pub pbNonce: *mut u8,
+    pub cbNonce: u32,
+    pub pbAuthData: *mut u8,
+    pub cbAuthData: u32,
+    pub pbTag: *mut u8,
+    pub cbTag: u32,
+    pub pbMacContext: *mut u8,
+    pub cbMacContext: u32,
+    pub cbAAD: u32,
+    pub cbData: u64,
+    pub dwFlags: u32,
+}
+#[repr(C)]
+pub struct NCRYPT_CIPHER_PADDING_INFO {
+    pub cbSize: u32,
+    pub dwFlags: u32,
+    pub pbIV: *mut u8,
+    pub cbIV: u32,
+    pub pbOtherInfo: *mut u8,
+    pub cbOtherInfo: u32,
+}
+pub const BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION: u32 = 1u32;
+pub const NCRYPT_CIPHER_OTHER_PADDING_FLAG: u32 = 2u32;
+pub const NCRYPT_PAD_CIPHER_FLAG: u32 = 16u32;
+pub const NCRYPT_PERSIST_ONLY_FLAG: u32 = 1073741824u32;
+pub const NCRYPT_PERSIST_FLAG: u32 = 2147483648u32;
 pub const BCRYPT_ECDH_PUBLIC_P384_MAGIC: u32 = 860570437u32;
 pub const BCRYPT_ECDSA_PUBLIC_P384_MAGIC: u32 = 861094725u32;
 pub const NCRYPTBUFFER_CLAIM_KEYATTESTATION_NONCE: u32 = 49u32;
@@ -87,6 +117,13 @@ mod tests {
             offset_of!(CERT_CONTEXT, hCertStore),
             if wide { 32 } else { 16 }
         );
+        type Mode = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO;
+        assert_eq!(size_of::<Mode>(), if wide { 88 } else { 64 });
+        assert_eq!(offset_of!(Mode, pbTag), if wide { 40 } else { 24 });
+        assert_eq!(offset_of!(Mode, cbData), if wide { 72 } else { 48 });
+        type Padding = NCRYPT_CIPHER_PADDING_INFO;
+        assert_eq!(size_of::<Padding>(), if wide { 40 } else { 24 });
+        assert_eq!(offset_of!(Padding, pbOtherInfo), if wide { 24 } else { 16 });
         assert_eq!(size_of::<TBS_CONTEXT_PARAMS>(), 4);
         assert_eq!(size_of::<TBS_CONTEXT_PARAMS2>(), 8);
         assert_eq!(offset_of!(TBS_CONTEXT_PARAMS2, Anonymous), 4);
@@ -111,6 +148,26 @@ unsafe extern "system" {
         pszalgid: *const u16,
         pszkeyname: *const u16,
         dwlegacykeyspec: u32,
+        dwflags: NCRYPT_FLAGS,
+    ) -> i32;
+    pub fn NCryptDecrypt(
+        hkey: usize,
+        pbinput: *const u8,
+        cbinput: u32,
+        ppaddinginfo: *const c_void,
+        pboutput: *mut u8,
+        cboutput: u32,
+        pcbresult: *mut u32,
+        dwflags: NCRYPT_FLAGS,
+    ) -> i32;
+    pub fn NCryptEncrypt(
+        hkey: usize,
+        pbinput: *const u8,
+        cbinput: u32,
+        ppaddinginfo: *const c_void,
+        pboutput: *mut u8,
+        cboutput: u32,
+        pcbresult: *mut u32,
         dwflags: NCRYPT_FLAGS,
     ) -> i32;
     pub fn NCryptDeleteKey(hkey: usize, dwflags: u32) -> i32;

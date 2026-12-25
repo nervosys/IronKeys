@@ -362,17 +362,24 @@ lives. The plaintext is in process memory before sealing and after opening.
 AES-256-GCM Keystore key under the same rules as the asymmetric keys:
 custody from `KeyInfo`, declarations by level, the policy rechecked after
 generation with the key deleted on refusal, and per-use authentication
-through a `Cipher` CryptoObject. The Keystore chooses every IV. The sealed
+through a `Cipher` CryptoObject. The Android Keystore chooses every IV. The sealed
 format is versioned (`IKSL`, version 1) and carries a 32-byte key reference;
 it binds the header, the key reference, the IV and the caller's associated
 data; a failed open leaves no plaintext in the
-output. There is no Apple implementation: the Secure Enclave holds P-256
+output. `cng::create_sealer` and `CngSealer` implement it on Windows with an
+AES-256-GCM key in the Software Key Storage Provider: not exportable, but
+software custody (`windows-cng-software`), because the Platform Crypto Provider
+refuses symmetric keys and a TPM P-384 key would make every sealed value
+quantum-vulnerable. Windows stores the generation inside the key, so the
+application keeps nothing. It takes the IV rather than choosing one;
+`CngSealer` draws each from IronCrypto's DRBG. Its tests run on any Windows,
+CI's included. There is no Apple implementation: the Secure Enclave holds P-256
 keys only. The format is tested by property and break tests (round trip,
 every byte flipped, wrong associated data, wrong key, version refusal,
 output wiping, a value for another key reference refused with no call to the
 key, a flipped bit in the reference refused or failing authentication, the
-earlier layout refused, lengths against the table), not by invented vectors; AES-GCM itself is IronCrypto's and
-the Keystore's.
+earlier layout refused, lengths against the table), not by invented vectors; AES-GCM itself is IronCrypto's,
+the Keystore's and Windows'.
 
 ### Apple
 

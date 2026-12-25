@@ -11,9 +11,12 @@
 //! value is reported then and counts toward the TPM's dictionary-attack
 //! lockout.
 //!
+//! [`CngSealer`] is different: an AES-256-GCM key in Windows' Software Key
+//! Storage Provider, not the TPM, and with no usage authorization.
+//!
 //! # Scope
 //!
-//! P-384 only, as in IronPrivacyGuard's backend this is taken from. The usage
+//! TPM keys are P-384 only, as in IronPrivacyGuard's backend this is taken from. The usage
 //! authorization is the caller's to derive: this module does not stretch a
 //! PIN. Windows only.
 
@@ -24,6 +27,8 @@ use crate::{
 };
 use ic_core::traits::{Digest, KeyAgreement as _, RandomSource};
 use ironkeys_cng::{Algorithm, Key, Provider as Storage, status};
+
+pub use crate::cng_sealer::{CngSealer, create_sealer, delete_sealer};
 
 /// A failed CNG call and its `HRESULT`.
 pub use ironkeys_cng::Error as CngError;
@@ -62,13 +67,17 @@ pub enum OpenError {
     /// The provider description or the host's custody policy does not accept
     /// a key from this provider. Nothing was opened.
     Policy,
-    /// The Platform Crypto Provider could not be opened: no usable TPM.
+    /// The key storage provider could not be opened. For the Platform Crypto
+    /// Provider that means no usable TPM.
     Unavailable(CngError),
     /// A CNG call failed. The `HRESULT` says why: a missing key, a wrong
     /// usage authorization, a TPM in lockout.
     Cng(CngError),
-    /// The key exists but is not a P-384 key of the role asked for.
+    /// The key exists but is not of the kind asked for: a P-384 key of that
+    /// role, or for a sealer an AES-256 key [`create_sealer`] made.
     WrongKey,
+    /// The operating system gave no random bytes.
+    Random,
 }
 
 impl std::fmt::Display for OpenError {
@@ -76,13 +85,11 @@ impl std::fmt::Display for OpenError {
         match self {
             Self::Policy => f.write_str("the custody policy does not accept this key provider"),
             Self::Unavailable(e) => {
-                write!(
-                    f,
-                    "the Microsoft Platform Crypto Provider is unavailable: {e}"
-                )
+                write!(f, "the Windows key storage provider is unavailable: {e}")
             }
             Self::Cng(e) => write!(f, "{e}"),
-            Self::WrongKey => f.write_str("the key is not a P-384 key of the requested role"),
+            Self::WrongKey => f.write_str("the key is not of the kind or role asked for"),
+            Self::Random => f.write_str("the operating system gave no random bytes"),
         }
     }
 }
@@ -101,7 +108,7 @@ const NTE_PERM: i32 = 0x8009_0010_u32 as i32;
 /// Statuses after which the same request may succeed: the TPM asked for a
 /// retry, yielded or is self-testing, or TPM Base Services had an I/O error,
 /// was not running, was starting, or was out of contexts or resources.
-const TRANSIENT: [u32; 9] = [
+pub(crate) const TRANSIENT: [u32; 9] = [
     0x8028_0800, // TPM_E_RETRY
     0x8028_0908, // TPM 2.0 RC_YIELDED
     0x8028_090a, // TPM 2.0 RC_TESTING

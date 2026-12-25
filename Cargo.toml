@@ -85,8 +85,17 @@ tpm2 = ["std", "dep:ironkeys-tpm2", "dep:ic-ec", "dep:ic-hash", "dep:ic-pkix"]
 # The AWS KMS provider: P-384 keys that stay in AWS KMS.
 kms = ["std", "dep:ironkeys-kms", "dep:ic-ec", "dep:ic-hash", "dep:ic-pkix"]
 # The Windows CNG provider: P-384 keys persisted in the machine's TPM by the
-# Platform Crypto Provider. Builds nothing on other systems.
-cng = ["std", "dep:ironkeys-cng", "dep:ic-ec", "dep:ic-hash", "dep:ic-pkix"]
+# Platform Crypto Provider, and an AES-256-GCM sealer in Windows key storage.
+# Builds nothing on other systems.
+cng = [
+    "std",
+    "dep:ironkeys-cng",
+    "dep:ic-ec",
+    "dep:ic-hash",
+    "dep:ic-pkix",
+    "dep:ic-drbg",
+    "ic-drbg?/std",
+]
 # Ed25519 and X25519 identity keys whose seed is stored wrapped to a P-256
 # key-agreement key (an Enclave or Keystore key) and unwrapped into this
 # process for one operation at a time. Software custody.

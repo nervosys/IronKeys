@@ -12,6 +12,13 @@
   on IronCrypto 0.11 too.
 - `ironkeys-kms` moves from IronSocketLayer 0.7 to 0.10, so the build links one
   IronCrypto; it had two.
+- Windows sealer (feature `cng`): `cng::create_sealer`, `CngSealer` and
+  `delete_sealer`, a `SymmetricSealer` over a non-exportable AES-256-GCM key in
+  Windows' Software Key Storage Provider, with its `Generation` stored in the
+  key. New `ProviderKind::WindowsCngSoftware` (`windows-cng-software`, software
+  custody, not exportable). A key belongs to one user on one machine.
+  `ironkeys-cng` gains `SoftwareProvider` and `AesKey`. `OpenError::Random` is
+  new.
 - `QuantumExposure` reads two assumptions IronCrypto's ontology has added.
   `one-way-functions`, which it now lists beside every other one, is neither a
   basis nor a mark against one; unclassified, it made every ML-DSA and SLH-DSA
