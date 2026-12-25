@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 — 2026-12-22
+## 0.3.0 — 2026-12-25
 
 `ironkeys`, `ironkeys-pkcs11`, `-tpm2`, `-kms` and `-cng` are 0.3.0.
 `ironkeys-apple` and `ironkeys-android` are released for the first time, at
